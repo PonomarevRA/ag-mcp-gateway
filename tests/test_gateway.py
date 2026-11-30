@@ -80,6 +80,7 @@ def test_journal_rotation_and_budget_shrink(tmp_path):
     current = (tmp_path / "calls.0.jsonl").read_text().splitlines()
     assert json.loads(current[-1])["seq"] == 199
     smaller = Journal(tmp_path, 4096)
+    assert next(smaller.newest_events(4096))["seq"] == 199
     smaller.write({"seq": 200})
     assert sum(path.stat().st_size for path in tmp_path.glob("*.jsonl")) <= 4096
 

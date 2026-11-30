@@ -32,7 +32,7 @@ class TechnicalJournal:
         """Open the journal with a per-file cap and expire events by age in the writer."""
         self.path = path
         self.max_bytes = min(max_bytes, LOG_FILE_MAX_BYTES)
-        self._retention = timedelta(days=retention_days)
+        self._retention = timedelta(days=min(retention_days, DEFAULT_LOG_RETENTION_DAYS))
         self._db = None
         self._db_lock = Lock()
         self._ready = Condition()

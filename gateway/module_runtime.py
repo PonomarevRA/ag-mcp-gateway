@@ -2,6 +2,7 @@
 
 import asyncio
 from time import monotonic
+from uuid import uuid4
 
 from jsonschema.exceptions import ValidationError
 from mcp import types
@@ -195,7 +196,8 @@ class ModuleService:
         module = state.modules.get(request.id)
         if module is None:
             raise ModuleError("Module not found")
-        return {"id": module.id, "result": await self.execute(module, request.data, metadata)}
+        result = await self.run_logged(module, request.data, metadata, state.revision, uuid4().hex)
+        return {"id": module.id, "result": result}
 
     def published_tools(self) -> tuple[types.Tool, ...]:
         """Describe the active aggregate tools without exposing their private definitions."""
@@ -220,6 +222,7 @@ class ModuleService:
         input_bytes = output_bytes = 0
         session_tag = workflow_tag = None
         trace = TraceContext.from_metadata(metadata)
+        operation_id = uuid4().hex
         try:
             if metadata is not None:
                 try:
@@ -234,7 +237,7 @@ class ModuleService:
             except ValidationError as error:
                 raise ModuleError("Arguments do not match the published module schema") from error
             input_bytes = len(bounded_json(data))
-            value = await self.execute(module, data, metadata)
+            value = await self.run_logged(module, data, metadata, state.revision, operation_id)
             output = bounded_json(value)
             output_bytes = len(output)
             result = types.CallToolResult(
@@ -252,16 +255,39 @@ class ModuleService:
             self.router.telemetry.completed(name, outcome, (monotonic() - start) * 1000, False,
                                             input_bytes, output_bytes, track_tool=name in self.registry.state.publications,
                                             session_tag=session_tag, task_tag=workflow_tag,
-                                            trace_id=trace.trace_id if trace else None, module_step=True)
+                                            trace_id=trace.trace_id if trace else None, module_step=True,
+                                            operation_id=operation_id)
 
-    async def execute(self, module: Module, data, metadata=None):
-        """Apply a saved definition under a shared timeout, forwarding context to each call."""
+    async def run_logged(self, module: Module, data, metadata, revision: int, operation_id: str):
+        """Run a single module revision and correlate its lifecycle and upstream calls."""
+        events = self.router.telemetry.technical
+        context = self.log_context(metadata, operation_id) if events is not None else None
+        if events is not None:
+            events.module_run(module.id, revision, data, "started", **context)
+        outcome = "error"
+        try:
+            value = await self.execute(module, data, metadata, operation_id=operation_id)
+            outcome = "ok"
+            return value
+        except ModuleError as error:
+            if isinstance(error.__cause__, TimeoutError):
+                outcome = "timeout"
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            if events is not None:
+                events.module_run(module.id, revision, data, outcome, **context)
+
+    async def execute(self, module: Module, data, metadata=None, *, operation_id=None):
+        """Apply a saved definition within one timeout shared by its steps."""
         pipeline = Pipeline(data)
         try:
             async with asyncio.timeout(min(60, self.router.profile.timeout_seconds)):
                 for step in module.steps:
                     if isinstance(step, Call):
-                        value = await self.call(step, pipeline, metadata)
+                        value = await self.call(step, pipeline, metadata, operation_id)
                     else:
                         value = pipeline.apply(step)
                     pipeline.record(step, value)
@@ -269,10 +295,27 @@ class ModuleService:
             raise ModuleError("Module execution timed out") from error
         return pipeline.context["value"]
 
-    async def call(self, step: Call, pipeline: Pipeline, metadata):
+    @staticmethod
+    def log_context(metadata, operation_id: str) -> dict:
+        """Derive safe correlation fields even for a manually invoked module."""
+        trace = TraceContext.from_metadata(metadata)
+        context = {"operation_id": operation_id, "trace_id": trace.trace_id if trace else None}
+        if metadata is not None:
+            try:
+                _, context["session_tag"] = session_attribution(metadata)
+                if TASK_META in metadata:
+                    context["task_tag"] = task_tag(metadata[TASK_META])
+            except ValueError:
+                pass
+        return context
+
+    async def call(self, step: Call, pipeline: Pipeline, metadata, operation_id: str | None = None):
         """Apply the regular gateway policies and require a current upstream read-only hint."""
         arguments = object_required(pipeline.get(step.arguments))
-        result = await self.router.call(step.tool, arguments, metadata=metadata, require_read_only=True)
+        options = {"metadata": metadata, "require_read_only": True}
+        if operation_id is not None:
+            options["operation_id"] = operation_id
+        result = await self.router.call(step.tool, arguments, **options)
         if result.isError:
             raise ModuleError("A read-only MCP step failed or is unavailable")
         return result_data(result, allow_text=True)

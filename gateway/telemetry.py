@@ -10,12 +10,13 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from shutil import copyfileobj
 from time import time
 
 _LOG = logging.getLogger("gateway")
 _SEGMENTS = 4
 LOG_FILE_MAX_BYTES = 50_000_000
-DEFAULT_LOG_RETENTION_DAYS = 7
+DEFAULT_LOG_RETENTION_DAYS = 1
 LOG_RETENTION_INTERVAL_SECONDS = 60
 _RETIRED_TOOL_LIMIT = 256
 
@@ -27,22 +28,70 @@ class Journal:
         """Trim retained segments to the configured bound before accepting events."""
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.paths = [folder / f"calls.{index}.jsonl" for index in range(_SEGMENTS)]
-        self.segment_bytes = min(max_bytes // _SEGMENTS, LOG_FILE_MAX_BYTES)
+        self.segment_bytes = min(max_bytes, LOG_FILE_MAX_BYTES) // _SEGMENTS
         for path in self.paths:
-            if path.exists() and path.stat().st_size > self.segment_bytes:
-                path.unlink()
+            path.with_suffix(".prune").unlink(missing_ok=True)
+            if path.exists():
+                self._cap_segment(path)
+
+    def _cap_segment(self, path: Path) -> None:
+        """Keep complete recent records when a legacy segment exceeds the new quota."""
+        with path.open("rb") as source:
+            stat = os.fstat(source.fileno())
+            if stat.st_size <= self.segment_bytes:
+                return
+            source.seek(stat.st_size - self.segment_bytes - 1)
+            source.readline()
+            self._replace_with_suffix(path, source, stat.st_mtime)
 
     def prune_expired(self, retention_days: int) -> None:
-        """Remove segments whose last append predates the configured retention window."""
-        cutoff = time() - retention_days * 86400
+        """Remove expired call records, including prefixes of still-active segments."""
+        cutoff = time() - min(retention_days, DEFAULT_LOG_RETENTION_DAYS) * 86400
         for path in self.paths:
             try:
-                if path.stat().st_mtime < cutoff:
-                    path.unlink()
+                self._prune_segment(path, cutoff)
             except FileNotFoundError:
                 continue
             except OSError:
                 _LOG.warning("Unable to expire a gateway call journal segment")
+
+    @staticmethod
+    def _prune_segment(path: Path, cutoff: float) -> None:
+        """Find the first non-expired record in a chronological journal segment."""
+        with path.open("rb") as source:
+            # Legacy records without timestamps inherit the segment's last write time.
+            modified = os.fstat(source.fileno()).st_mtime
+            while True:
+                offset = source.tell()
+                line = source.readline()
+                if not line:
+                    path.unlink()
+                    return
+                try:
+                    timestamp = datetime.fromisoformat(json.loads(line)["at"]).timestamp()
+                except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+                    timestamp = modified
+                if timestamp >= cutoff:
+                    break
+            if offset:
+                source.seek(offset)
+                Journal._replace_with_suffix(path, source, modified)
+
+    @staticmethod
+    def _replace_with_suffix(path: Path, source, modified: float) -> None:
+        """Replace the segment with its unread bytes, preserving the legacy cutoff."""
+        if source.tell() == os.fstat(source.fileno()).st_size:
+            path.unlink()
+            return
+        temporary = path.with_suffix(".prune")
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as sink:
+                copyfileobj(source, sink, length=64 * 1024)
+            os.utime(temporary, (modified, modified))
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def write(self, event: dict) -> None:
         """Append one event, discarding oldest segments first during rotation."""
@@ -246,7 +295,8 @@ class Telemetry:
             del self.tools[name]
 
     def completed(self, tool, outcome, elapsed_ms, merged, input_bytes, output_bytes, *,
-                  session_tag=None, task_tag=None, trace_id=None, error_code=None, track_tool=True, module_step=False):
+                  session_tag=None, task_tag=None, trace_id=None, error_code=None, track_tool=True,
+                  module_step=False, operation_id=None):
         """Update rollups and append one sanitized event per inbound request."""
         duration = round(elapsed_ms, 2)
         if self.history is not None and outcome == "ok" and not merged:
@@ -277,6 +327,8 @@ class Telemetry:
             event["task_tag"] = task_tag
         if trace_id is not None:
             event["trace_id"] = trace_id
+        if operation_id is not None:
+            event["operation_id"] = operation_id
         if module_step:
             event["module_step"] = True
         try:
@@ -286,7 +338,8 @@ class Telemetry:
             if self.journal_errors == 1:
                 _LOG.warning("Unable to append the gateway call journal")
         if self.technical is not None and error_code is not None:
-            self.technical.call_error(tool, outcome, error_code, duration, trace_id, session_tag, joined=merged)
+            self.technical.call_error(tool, outcome, error_code, duration, trace_id, session_tag,
+                                      joined=merged, operation_id=operation_id, task_tag=task_tag)
         else:
             _LOG.info("%s %s %.1fms%s", tool, outcome, elapsed_ms, " joined" if merged else "")
 

@@ -42,7 +42,7 @@ def wait_for_status(journal, *, oldest=None, latest=None):
 
 def test_idle_cleanup_preserves_recent_events_and_expires_old_cursors(tmp_path, journal_clock):
     """Periodic retention works on an idle profile and only removes the expired prefix."""
-    journal = TechnicalJournal(tmp_path / "technical.sqlite3", 65_536, retention_days=1)
+    journal = TechnicalJournal(tmp_path / "technical.sqlite3", 65_536, retention_days=7)
     try:
         for _ in range(2):
             journal.emit({"message": "old"})

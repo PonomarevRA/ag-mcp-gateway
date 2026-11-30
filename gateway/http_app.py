@@ -120,7 +120,7 @@ async def maintain_hooks(registry):
 
 
 async def maintain_call_journal(journal, retention_days: int):
-    """Expire call segments even while the gateway receives no requests."""
+    """Expire call records even while the gateway receives no requests."""
     while True:
         await asyncio.sleep(LOG_RETENTION_INTERVAL_SECONDS)
         journal.prune_expired(retention_days)

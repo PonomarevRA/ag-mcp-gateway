@@ -9,6 +9,8 @@ from mcp import types
 from starlette.testclient import TestClient
 
 from gateway.http_app import create_app
+from gateway.module_registry import ModuleRegistry, Run, Save
+from gateway.module_runtime import ModuleService
 from gateway.policy_settings import ToolPolicySettings
 from gateway.profile import Profile
 from gateway.router import Router
@@ -75,6 +77,91 @@ def rpc(client, path, method, params=None, headers=HEADERS):
     if params is not None:
         body["params"] = params
     return client.post(path, json=body, headers=headers)
+
+
+def test_atlas_module_history_reaches_the_collector(tmp_path, monkeypatch):
+    """Link a stale check and a fresh retry without logging arbitrary tool input or output."""
+    tool_name = "atlas.get_position_dependencies"
+    old_snapshot, new_snapshot = "a" * 32, "b" * 32
+    head = "c" * 40
+
+    class Atlas:
+        """Return a controlled position result through the normal Gateway route."""
+
+        async def call_tool(self, name, arguments, meta=None):
+            """Report a stale snapshot in text and a fresh one in structured content."""
+            snapshot = arguments["snapshotId"]
+            payload = {"snapshotId": snapshot, "status": "resolved",
+                       "dependencyFreshness": {"status": "match"}, "private": "fixture-private-result"}
+            if snapshot == old_snapshot:
+                payload.update(status="unknown", dependencyFreshness={"status": "changed"})
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(payload))])
+            return types.CallToolResult(structuredContent=payload, content=[])
+
+    async def run_backend(name, config, timeout, publish, authorization, *, probe):
+        """Publish the read-only position tool in the real gateway catalog."""
+        tool = types.Tool(name="get_position_dependencies", inputSchema={"type": "object"},
+                          annotations=types.ToolAnnotations(readOnlyHint=True))
+        publish(name, Atlas(), {tool_name: tool}, "ready")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("gateway.connections.run_backend", run_backend)
+    profile = Profile.model_validate({
+        "name": "fixture", "modules_enabled": True, "module_chain_tools": [tool_name],
+        "management_bridge": True, "access_token_env": "FIXTURE_GATEWAY",
+        "backends": {"atlas": {"transport": "stdio", "command": "fixture"}},
+    })
+    journal = TechnicalJournal(tmp_path / "technical.sqlite3", 65_536)
+    telemetry = Telemetry(Journal(tmp_path / "calls", 4096), technical=TechnicalEvents(journal, profile.endpoint_key))
+    router = Router(profile, telemetry)
+    router.modules = ModuleRegistry(router, tmp_path / "modules.json")
+    app = create_app(router, PORT, "fixture-gateway", technical=journal)
+    metadata = {"ag-mcp-gateway/task-id": "fixture-private-task"}
+
+    def workflow_events(client, count):
+        """Wait for the collector endpoint to expose the committed workflow events."""
+        deadline = monotonic() + 4
+        while monotonic() < deadline:
+            response = client.get(LOGS + "/events", headers=HEADERS)
+            assert response.status_code == 200
+            rows = [row for row in response.json()["events"] if row["category"] == "gateway.workflow"]
+            if len(rows) == count:
+                return rows
+            sleep(0.01)
+        raise AssertionError("Expected workflow history was not committed")
+
+    try:
+        with TestClient(app, base_url=ORIGIN, client=("127.0.0.1", 51200)) as client:
+            saved = router.modules.save(Save(expected_revision=0, module={
+                "id": "review", "title": "Review", "steps": [
+                    {"op": "object", "fields": {"snapshotId": "/input/snapshotId", "file": "/input/file"}},
+                    {"op": "call", "tool": tool_name},
+                ],
+            }))
+            revision = saved["revision"]
+            payload = {"prHead": head, "snapshotId": old_snapshot, "file": "fixture-private-path.cs"}
+            service = ModuleService(router.modules, router)
+            client.portal.call(service.run, Run(id="review", data=payload, expected_revision=revision), metadata)
+            first = workflow_events(client, 3)
+            operation = first[0]["operationId"]
+            retry = {**payload, "snapshotId": new_snapshot, "previousOperationId": operation,
+                     "retryReason": "stale_snapshot"}
+            client.portal.call(service.run, Run(id="review", data=retry, expected_revision=revision), metadata)
+            rows = workflow_events(client, 6)
+            assert [row["eventName"] for row in rows] == ["module.started", "atlas.position", "module.finished"] * 2
+            assert len({row["taskId"] for row in rows}) == 1 and rows[0]["taskId"]
+            assert [row["operationId"] for row in rows[:3]] == [operation] * 3
+            assert len({row["operationId"] for row in rows}) == 2
+            assert rows[1]["properties"]["sourceStatus"] == "changed"
+            assert rows[1]["properties"]["snapshotId"] == old_snapshot
+            assert rows[3]["properties"]["prHead"] == head
+            assert rows[3]["properties"]["previousOperationId"] == operation
+            assert rows[3]["properties"]["declaredRetryReason"] == "stale_snapshot"
+            assert rows[4]["properties"]["sourceStatus"] == "match"
+            assert rows[4]["properties"]["snapshotId"] == new_snapshot
+            assert "fixture-private-" not in json.dumps(rows)
+    finally:
+        journal.close()
 
 
 def test_external_collection_and_agent_diagnosis(tmp_path, monkeypatch):
@@ -214,8 +301,9 @@ def test_collector_byte_limit_preserves_continuation():
 
 
 def test_call_journal_file_cap_and_idle_expiry(tmp_path, monkeypatch):
-    """Apply the 50 MB file ceiling to legacy quotas and expire an idle segment."""
+    """Clamp legacy quotas and prune expired rows from idle and active segments."""
     import os
+    from datetime import datetime, timedelta, timezone
 
     from gateway.http_app import maintain_call_journal
     from gateway.telemetry import LOG_FILE_MAX_BYTES
@@ -224,13 +312,15 @@ def test_call_journal_file_cap_and_idle_expiry(tmp_path, monkeypatch):
     with old.open("wb") as source:
         source.truncate(LOG_FILE_MAX_BYTES + 1)
     journal = Journal(tmp_path, 1_000_000_000)
-    assert journal.segment_bytes == LOG_FILE_MAX_BYTES
+    assert sum(journal.segment_bytes for _ in journal.paths) == LOG_FILE_MAX_BYTES
     assert not old.exists()
     journal.write({"tool": "fixture.read"})
     old = journal.paths[1]
     journal.paths[0].rename(old)
     os.utime(old, (100, 100))
-    journal.write({"tool": "fixture.read"})
+    now = datetime.now(timezone.utc)
+    journal.write({"tool": "fixture.expired", "at": (now - timedelta(hours=25)).isoformat()})
+    journal.write({"tool": "fixture.recent", "at": now.isoformat()})
     monkeypatch.setattr("gateway.http_app.LOG_RETENTION_INTERVAL_SECONDS", 0.005)
 
     async def expire():
@@ -246,6 +336,7 @@ def test_call_journal_file_cap_and_idle_expiry(tmp_path, monkeypatch):
 
     asyncio.run(expire())
     assert journal.paths[0].exists()
+    assert [event["tool"] for event in journal.newest_events(4096)] == ["fixture.recent"]
 
 
 def test_cli_logs_reads_recent_matches_before_scanning_retained_history(tmp_path, monkeypatch, capsys):

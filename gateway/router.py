@@ -316,12 +316,14 @@ class Router:
                 and annotations is not None and annotations.readOnlyHint is True)
 
     async def call(self, name: str, arguments: dict, *, metadata: dict | None = None,
-                   require_read_only: bool = False, mock_trace: dict | None = None) -> types.CallToolResult:
+                   require_read_only: bool = False, mock_trace: dict | None = None,
+                   operation_id: str | None = None) -> types.CallToolResult:
         """
         Check deny policy, apply configured hooks and dispatch an inbound tool call.
 
         An internal mock caller may supply a fresh dictionary for stage outcomes.
         The trace records stage states and a change flag without copying payloads.
+        An operation ID links a module step without forwarding it to the upstream.
         """
         start = monotonic()
         if mock_trace is not None:
@@ -438,6 +440,11 @@ class Router:
             else:
                 output_bytes = len(result.model_dump_json(by_alias=True, exclude_none=True).encode())
             outcome = "error" if result.isError else "ok"
+            if self.telemetry.technical is not None:
+                self.telemetry.technical.atlas_position(
+                    name, arguments, result, operation_id=operation_id,
+                    trace_id=trace.trace_id if trace else None, session_tag=session_tag, task_tag=workflow_tag,
+                )
             if outcome == "ok" and not joined:
                 self.keywords.observe(name, arguments, result.structuredContent)
             error_code = (dispatch.error_code or "upstream_tool_error") if result.isError else None
@@ -460,7 +467,7 @@ class Router:
             elapsed_ms = (monotonic() - start) * 1000
             self.telemetry.completed(metric_name, outcome, elapsed_ms, joined, input_bytes, output_bytes,
                                      session_tag=session_tag, task_tag=workflow_tag, trace_id=trace.trace_id if trace else None,
-                                     error_code=error_code, module_step=require_read_only,
+                                     error_code=error_code, module_step=require_read_only, operation_id=operation_id,
                                      track_tool=metric_name == "(unknown)" or metric_name in self.routes
                                      or metric_name in self.profile.denied)
 

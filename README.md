@@ -6,6 +6,8 @@
 
 Локальный standalone-шлюз объединяет MCP-серверы для нескольких агентов на одной машине. Он показывает каталог и состояние подключений, применяет политику инструментов, объединяет одинаковые одновременные вызовы при явном разрешении и экспортирует технические логи и метрики.
 
+![Каталог MCP-серверов Gateway в тёмной теме](readme-overview.ru.png)
+
 ### Установка и первый запуск
 
 1. Возьмите архив `ag-mcp-gateway-VERSION-macos-ARCH.zip` из согласованного канала поставки. Проверьте архитектуру командой `uname -m` и SHA-256 по контрольной сумме поставки. Для поставки x86‑64 на Apple Silicon требуется Rosetta.
@@ -58,6 +60,8 @@
 ## English
 
 A local standalone gateway lets several agents use MCP servers through one service on the same machine. It provides a catalog and connection status, tool policies, opt-in coalescing of identical concurrent calls, and a pull interface for logs and metrics.
+
+![Gateway MCP server catalog in dark mode](readme-overview.en.png)
 
 ### Install and run
 

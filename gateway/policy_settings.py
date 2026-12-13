@@ -77,6 +77,13 @@ class ToolPolicySettings:
         self.router.management_singleflight = singleflight - self.baseline_singleflight
         self.state = state
 
+    def enable_backends(self, additions) -> None:
+        """Apply persisted denials before exposing tools of newly registered backends."""
+        self.router.profile.backends.update(additions)
+        self.router.statuses.update(dict.fromkeys(additions, "starting"))
+        self.router.telemetry.add_backends(additions)
+        self._publish(self.state)
+
     def change(self, change: PolicyChange) -> int:
         """Write one small CAS update atomically, then expose it on the event loop."""
         if change.expected_revision != self.state.revision:

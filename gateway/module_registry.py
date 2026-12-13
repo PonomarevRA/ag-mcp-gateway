@@ -46,6 +46,13 @@ class Object(Step):
     fields: dict[JsonKey, Pointer] = Field(max_length=32)
 
 
+class Defaults(Step):
+    """Supply missing top-level arguments while preserving every explicit value."""
+
+    op: Literal["defaults"]
+    values: dict[JsonKey, JsonValue] = Field(min_length=1, max_length=32)
+
+
 class Find(Step):
     """Select one object by an exact string match in a previous result."""
 
@@ -92,7 +99,8 @@ class Call(Step):
     arguments: Pointer = "/value"
 
 
-Operation = Annotated[Select | Object | Find | Compare | Containment | Aggregate | Math | Call, Field(discriminator="op")]
+Operation = Annotated[Select | Object | Defaults | Find | Compare | Containment | Aggregate | Math | Call,
+                      Field(discriminator="op")]
 
 
 class Module(Contract):

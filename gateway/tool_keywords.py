@@ -93,6 +93,7 @@ class ToolKeywords:
 
     def __init__(self):
         """Start a fresh profile-local observation window."""
+        self._wake: asyncio.Event | None = None
         self._pending = deque(maxlen=_PENDING_LIMIT)
         self._observed: OrderedDict[str, tuple[float, Counter]] = OrderedDict()
 
@@ -103,6 +104,8 @@ class ToolKeywords:
         labels = observed_concepts(arguments) | observed_concepts(result)
         if labels:
             self._pending.append((name, labels))
+            if self._wake is not None:
+                self._wake.set()
 
     def collect(self) -> None:
         """Coalesce a bounded batch and expire least recently observed tool names."""
@@ -132,10 +135,27 @@ class ToolKeywords:
         return tuple(sorted(counts, key=lambda label: (-counts[label], label)))
 
     async def run(self) -> None:
-        """Batch enrichment while the profile is running."""
-        while True:
-            await asyncio.sleep(1)
-            self.collect()
+        """Sleep until the next observation or expiry, coalescing active traffic once a second."""
+        wake = asyncio.Event()
+        self._wake = wake
+        try:
+            while True:
+                if not self._pending:
+                    deadline = None
+                    if self._observed:
+                        expires, _ = next(iter(self._observed.values()))
+                        deadline = max(0, expires - monotonic())
+                    try:
+                        async with asyncio.timeout(deadline):
+                            await wake.wait()
+                    except TimeoutError:
+                        self.collect()
+                        continue
+                await asyncio.sleep(1)
+                wake.clear()
+                self.collect()
+        finally:
+            self._wake = None
 
     def describe(self, name, tool) -> dict:
         """Return descriptor terms, runtime labels and suggested follow-up searches."""

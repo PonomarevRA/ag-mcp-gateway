@@ -3,21 +3,17 @@
 from datetime import timedelta
 from uuid import uuid4
 
-import httpx
+from mcp import types
 from mcp.client.streamable_http import streamable_http_client
 
+from .bridge_errors import tool_error
+from .catalog_updates import CATALOG_META, CatalogWatch
 from .hook_lifecycle import HOOK_META
+from .local_client import local_client
 from .mcp_client import CatalogSession
 from .mcp_server import make_server, serve_stdio
 from .profile import mcp_path
-from .router import tool_error
 from .session_context import BRIDGE_SESSION_META, SESSION_META, SessionContext
-
-
-def local_client(token: str | None, timeout: float) -> httpx.AsyncClient:
-    """Use a direct connection so a local credential never passes through proxy settings."""
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    return httpx.AsyncClient(headers=headers, timeout=timeout, trust_env=False, follow_redirects=False)
 
 
 async def bridge(origin: str, profile: str, token: str | None, timeout: float,
@@ -32,10 +28,18 @@ async def bridge(origin: str, profile: str, token: str | None, timeout: float,
         async with streamable_http_client(f"{origin}{path}", http_client=http) as streams:
             async with CatalogSession(*streams[:2], read_timeout_seconds=timedelta(seconds=timeout)) as client:
                 await client.initialize()
+                watch = CatalogWatch(http, origin, profile, backend)
 
                 async def tools(cursor, meta):
                     """Pass pagination through to the gateway without flattening the catalog."""
-                    return await client.catalog_page(cursor, meta)
+                    observe = not management and cursor is None
+                    if observe:
+                        values = meta.model_dump(by_alias=True, exclude_none=True) if meta else {}
+                        meta = types.RequestParams.Meta(**{**values, CATALOG_META: True})
+                    page = await client.catalog_page(cursor, meta)
+                    if observe:
+                        watch.observe(page, server.request_context.session)
+                    return page
 
                 async def call(params):
                     """Forward metadata and return the result already validated by the gateway."""
@@ -46,16 +50,14 @@ async def bridge(origin: str, profile: str, token: str | None, timeout: float,
                             meta[SESSION_META] = session.values
                         if hook_session is not None:
                             meta[HOOK_META] = hook_session
-                        return await client.request_tool(params.name, params.arguments, meta)
+                        result = await client.request_tool(params.name, params.arguments, meta)
+                        return watch.annotate(result)
                     except Exception:
-                        return tool_error("Gateway transport failed")
+                        return tool_error("Gateway transport failed. Check this Gateway MCP connection. "
+                                          "The outcome is unknown. Do not retry writes automatically.")
 
-                await serve_stdio(make_server(tools, call, forward_catalog_meta=True))
-
-
-async def read_status(origin: str, profile: str, token: str | None, timeout: float) -> dict:
-    """Fetch authenticated CLI status without printing connection details on failure."""
-    async with local_client(token, timeout) as http:
-        response = await http.get(f"{origin}/api/status/{profile}")
-        response.raise_for_status()
-        return response.json()
+                server = make_server(tools, call, forward_catalog_meta=True)
+                try:
+                    await serve_stdio(server, notify_tools=not management)
+                finally:
+                    await watch.close()

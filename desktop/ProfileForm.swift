@@ -305,8 +305,8 @@ final class ProfileForm: NSObject, NSPopoverDelegate {
                             help: localized("Параметры, которые шлюз передаст программе при запуске. Если они не нужны, оставьте поле пустым.",
                                             "These values are passed to the program at launch. Leave blank if the server needs no arguments."), input: arguments))
         }
-        group.add(note(localized("После сохранения запустите профиль. Для работающего профиля потребуется перезапуск.",
-                                                "Start the profile after saving. A running profile needs a restart.")))
+        group.add(note(localized("Если профиль запущен, шлюз попробует подключить новый MCP сразу.",
+                                                "If the profile is running, Gateway will try to connect the new MCP immediately.")))
     }
 
     private func actions() -> NSStackView {

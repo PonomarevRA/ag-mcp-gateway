@@ -13,14 +13,13 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
 from .agent_diagnostics import AgentDiagnostics
+from .catalog_updates import REFRESH
 from .chain_suggestions import ChainSuggestions
 from .connection_diagnostics import docker_recovery
 from .connections import ReauthorizationError
 from .credential_ui import LIVE_SETTINGS_HTML, SECURE_HTML, read_form
 from .dashboard import backend_filter, connection_status, last_call_line
 from .mcp_server import catalog_page, make_server
-from .mock_test_models import argument_issues, describe_issues
-from .mock_tests import MockTestError
 from .module_data import ModuleError
 from .module_runtime import ModuleService
 from .policy_settings import PolicyChange, PolicyState
@@ -161,6 +160,7 @@ class Management:
                 "status": self.router.statuses[name],
                 "last_call_at": self.router.telemetry.last_upstream_at(name),
                 "secret_preference": source,
+                **self.router.connections.update_status(name),
             }
             if self.credentials and name in self.router.connections.accounts:
                 entry["credentials_url"] = f"{views['credentials']}?backend={name}"
@@ -171,6 +171,8 @@ class Management:
         return {
             "profile": profile.endpoint_key,
             "revision": self.policy_state.revision,
+            "catalog_revision": self.router.catalog_revision,
+            "if_tools_missing": REFRESH,
             "views": views,
             "connections": connections,
             "tools": tools,
@@ -259,7 +261,7 @@ class Management:
                 else:
                     connected = await self.router.connections.reconnect(query.backend)
                     result = {"backend": query.backend, "connected": connected,
-                              "catalog_revision": self.router.catalog_revision}
+                              "catalog_revision": self.router.catalog_revision, "if_tools_missing": REFRESH}
             except ValidationError:
                 return tool_error("Invalid management arguments")
             except ReauthorizationError as error:
@@ -277,6 +279,8 @@ class Management:
 
     async def call_mock_test(self, command, arguments) -> types.CallToolResult:
         """Dispatch one test command and preserve its safe machine-readable failure code."""
+        from .mock_test_models import MockTestError, argument_issues, describe_issues
+
         model, _, _, execute = command
         try:
             result = await execute(model.model_validate(arguments))

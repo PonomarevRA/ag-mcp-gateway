@@ -11,6 +11,7 @@ struct Profile: Decodable {
     let backends: [String]
     let revision: String
     let restarted: Bool?
+    let application: String?
 
     var origin: URL { URL(string: "http://127.0.0.1:\(port)/")! }
     var status: URL { origin.appendingPathComponent("api/status/\(key)") }
@@ -981,12 +982,35 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         })
     }
 
+    /// Show live activation separately from a saved change that still needs attention.
     private func showSavedProfile(_ saved: Profile) async {
         await refreshProfiles(preferred: saved.name)
         UserDefaults.standard.set(saved.name, forKey: "selectedProfile")
         if active?.name != saved.name {
             active = nil
             showProfilePrompt()
+        }
+        if saved.application == "active" {
+            pending.remove(saved.name)
+            busy = false
+            await start(saved, reuseDemo: false, launchIfStopped: false)
+            if active?.name == saved.name {
+                describe(localized("MCP подключён. Если команд нет, обновите tools/list в клиенте.",
+                                   "MCP connected. If tools are missing, refresh tools/list in the client."))
+            }
+            return
+        }
+        if let status = saved.application, status != "offline", status != "restart_required" {
+            let retry = "--profile \(saved.name) desktop apply"
+            busy = false
+            if status == "pending" || status == "busy" {
+                describe(localized("Профиль сохранён. Проверьте подключение позже через \(retry).",
+                                   "Profile saved. Check the connection later with \(retry)."))
+            } else {
+                describe(localized("MCP сохранён. Проверьте настройки и повторите \(retry).",
+                                   "MCP saved. Check settings and retry \(retry)."))
+            }
+            return
         }
         pending.insert(saved.name)
         describe(localized("Сохранён \(saved.key). Запустите профиль для применения.",
@@ -998,8 +1022,8 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private func offerRestart(_ profile: Profile) {
         let alert = NSAlert()
         alert.messageText = localized("Перезапустить профиль?", "Restart the profile?")
-        alert.informativeText = localized("Изменения сохранены. Новый MCP появится после перезапуска.",
-                                          "Changes are saved. The new MCP will appear after restart.")
+        alert.informativeText = localized("Изменения сохранены. Для их применения нужен перезапуск профиля.",
+                                          "Changes saved. Restart the profile to apply them.")
         alert.addButton(withTitle: localized("Перезапустить", "Restart"))
         alert.addButton(withTitle: localized("Позже", "Later"))
         if alert.runModal() == .alertFirstButtonReturn {

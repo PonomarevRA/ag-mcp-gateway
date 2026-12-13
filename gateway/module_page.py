@@ -1,5 +1,6 @@
 """Render the browser-facing module catalog and dispatch authenticated forms."""
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from hmac import compare_digest
@@ -12,6 +13,7 @@ from starlette.responses import HTMLResponse, PlainTextResponse, RedirectRespons
 
 from .credential_ui import LIVE_SETTINGS_HTML, SECURE_HTML, read_form
 from .module_data import MAX_DATA, ModuleError, parse_json
+from .optimization_report import summarize, usage_panel
 from .module_registry import ActivateHook, Bind, Delete, HookCapability, PinHook, Publication, Publish, Run, Save, SetGenerations
 from .ui_locale import module_error, tr
 from .ui_shell import revision_notice, shell
@@ -22,6 +24,7 @@ EXAMPLE = {
     "steps": [{"op": "object", "fields": {"value": "/input/value"}}],
 }
 OPS = {
+    "defaults": "Значения по умолчанию",
     "select": "Выбор по пути", "object": "Сборка объекта", "compare": "Сравнение JSON",
     "contains": "Проверка включения", "filter": "Фильтр JSON", "aggregate": "Агрегация",
     "math": "Арифметика", "call": "Вызов MCP", "find": "Поиск одной записи",
@@ -132,6 +135,7 @@ class ModulePage:
         self.origin = origin
         self.csrf = csrf
         self.confirmations: dict[str, str] = {}
+        self.started = datetime.now(UTC)
 
     def hidden(self, action: str, revision: int) -> str:
         """Bind an action to this UI instance and the currently rendered revision."""
@@ -213,7 +217,7 @@ class ModulePage:
 
     def render(self, edit: str = "", *, tool_hint: str = "", notice: str = "", result: dict | None = None,
                status: int = 200, form: dict[str, str] | None = None, opened_session: dict | None = None,
-               recovery_action: str | None = None, invalid_field: str = ""):
+               recovery_action: str | None = None, invalid_field: str = "", usage: str = ""):
         """Render bounded definitions, form actions and the last explicit run result."""
         current = self.service.registry.catalog()
         modules = current["modules"]
@@ -304,6 +308,7 @@ class ModulePage:
         content = f"""<div class="module-main" data-ag-width="fill"><p>{tr("Преобразования JSON, вычисления и цепочки чтения")}</p>
 <p class="muted">{tr("Изменения действуют для следующих вызовов в текущей сессии.")}</p>
 {refresh}{alert if feedback_section is None else ""}
+{usage}
 <section data-ag-width="fill" aria-labelledby="library"><h2 id="library">{tr("Реестр")}</h2><p>{tr("Ревизия")} {revision}</p>
 <ul class="tools">{"".join(items) or empty_row("Модули ещё не добавлены.")}</ul>
 <a href="/modules#editor">{tr("Новый модуль")}</a></section>
@@ -312,7 +317,7 @@ class ModulePage:
 <form class="module-form" method="post" action="{escape(edit_action)}" data-ag-form-row="stack">{self.hidden("save", form_revision("save"))}
 <div class="module-field" data-ag-width="fill" data-ag-form-field><label for="definition">{tr("Определение JSON")}</label>
 <textarea id="definition" name="data" rows="11" maxlength="65536"{field_attributes("definition", "definition-help")}{edit_lock} required>{definition}</textarea>
-<p id="definition-help" class="muted">{tr("Операции: select, object, find, compare, contains, filter, aggregate, math, call.")}</p></div>
+<p id="definition-help" class="muted">{tr("Операции: select, object, defaults, find, compare, contains, filter, aggregate, math, call.")}</p></div>
 {save_button}</form>{delete}</section>{publication}
 <section data-ag-width="fill" aria-labelledby="hooks"><h2 id="hooks">{tr("Привязки к инструментам")}</h2>
 {alert if feedback_section == "hooks" else ""}
@@ -340,8 +345,13 @@ class ModulePage:
         """Open the library or edit one selected module."""
         receipt = request.query_params.get("confirmation", "")
         notice = self.confirmations.pop(receipt, "") if request.method == "GET" else ""
+        report = ""
+        router = self.service.router
+        if router.profile.agent_optimizations:
+            counts = await asyncio.to_thread(summarize, router.telemetry.journal, self.started)
+            report = usage_panel(counts)
         return self.render(request.query_params.get("edit", "")[:32], tool_hint=request.query_params.get("tool", "")[:128],
-                           notice=notice)
+                           notice=notice, usage=report)
 
     def confirmation(self, action: str, edit: str, tool: str):
         """Confirm a successful form edit once without letting URL text impersonate a result."""

@@ -6,6 +6,10 @@
 
 Локальный standalone-шлюз объединяет MCP-серверы для нескольких агентов на одной машине. Он показывает каталог и состояние подключений, применяет политику инструментов, объединяет одинаковые одновременные вызовы при явном разрешении и экспортирует технические логи и метрики.
 
+Для нескольких реплик используйте [корпоративный режим](docs/public/wiki/Operations-ru.md#корпоративный-режим). Локальный `serve` оставляет владельцу права администратора. Команда `serve-corporate` разделяет доступ к инструментам и управление подключениями.
+
+Для персонального доступа включите [Gateway Enterprise](docs/public/wiki/Operations-ru.md#gateway-enterprise). В нём есть вход через Keycloak или Microsoft Entra ID, групповые правила, общие квоты, панель реплик и телеметрия. Локальная установка сохраняет прежние настройки и зависимости.
+
 ![Каталог MCP-серверов Gateway в тёмной теме](readme-overview.ru.png)
 
 ### Установка и первый запуск
@@ -60,6 +64,10 @@
 ## English
 
 A local standalone gateway lets several agents use MCP servers through one service on the same machine. It provides a catalog and connection status, tool policies, opt-in coalescing of identical concurrent calls, and a pull interface for logs and metrics.
+
+For multiple replicas see [corporate mode](docs/public/wiki/Operations.md#corporate-mode). Local `serve` keeps owner administration. The separate `serve-corporate` command distinguishes tool access from connection management.
+
+For individual access, enable [Gateway Enterprise](docs/public/wiki/Operations.md#gateway-enterprise). It supports Keycloak or Microsoft Entra ID, group policies, shared quotas, a cluster dashboard and telemetry. Local defaults and dependencies stay unchanged.
 
 ![Gateway MCP server catalog in dark mode](readme-overview.en.png)
 

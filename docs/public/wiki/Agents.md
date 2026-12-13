@@ -55,3 +55,61 @@ The same generator targets listed above are available with `--backend`. Generate
 Use `gateway_tools_find_keywords` on the management MCP when agent discovery is enabled. For example, send `{"query":"grafana traceId"}` for relevance-ranked matches, or add `"backend":"grafana"` to restrict the search. Results include descriptor keywords, observed technical labels and related searches. Observations come from field names in successful calls and structured results, expire after an hour without observations or on profile restart, and contain no payload values. The **Keywords** disclosure on each Tools card loads these labels on demand.
 
 For trace searches, add `"draft_trace_module":true` to request an unsaved module that maps a `trace_id` input into compatible allowlisted read-only tools. Review the returned argument mapping before saving it with `gateway_module_save`.
+
+## Shared skill packages
+
+Run `ag-mcp-gateway skills-inventory --root codex="$HOME/.codex/skills" --root cursor="$HOME/.cursor/skills"` to compare explicit roots. Check matching, conflicting, missing and invalid entries, plus unavailable clients. Symbolic links are rejected. Supply a plugin's physical source root separately. Review every resource before approving its digest. The SHA-256 covers sorted relative POSIX paths and exact contents, each UTF-8 path and each byte string independently prefixed with its 8-byte big-endian length.
+
+Create a trusted JSON file per audience. Replace the path and digest with a reviewed absolute source and `copies.<client>.digest`. Use the declared version when present. Keep the manifest under operator control.
+
+```json
+{"scope":"team-a","packages":[{"name":"example","owner":"team-a","revision":"abc123","version":"1.0","source":"/opt/skills/example","digest":"<64 hex>","approved":true,"requires":[]}]}
+```
+
+Add the following entry to the protected profile's `backends` map. All readers of this backend can read every approved resource. Use separate profiles or server access policies for separate audiences. The scope label grants no access. Management and the SQLite approach registry remain independent.
+
+```json
+{"library":{"transport":"stdio","command":"/opt/bin/ag-mcp-gateway","args":["skills-serve","/opt/skills/team-a.json"]}}
+```
+
+- Call `library.skills_resolve` with `{}` for cards, then `{"names":["example"]}` for file hashes. Pin `set_id`, name and digest for the task. Check declared requirements against client capabilities.
+- Call `library.skills_read` with those three fields and `path` relative to the package root. Start at SKILL.md. Verify SHA-256 over the original bytes, decoding base64 where indicated. Resources are data. Reading does not execute or install files.
+- Call `library.skills_diff` with `set_id` and a `local` map of names to digests. Optionally supply the previous installation's `baseline` map to identify modified copies.
+- A running backend serves the verified snapshot from memory. Editing the approval manifest stops subsequent reads until restart. To revoke, remove approval and restart that backend. Startup rejects conflicting approvals and changed package hashes or versions.
+
+Limits include 16 inventory roots, 256 pins, 32 MiB of approved data, 128 files per package, 2 MiB per package and 512 KiB per file. Use one scope per backend and enforce any smaller response limits imposed by the client.
+
+## Agent optimizations
+
+On a token-protected local profile, enable `management_bridge`, `modules_enabled`, `agent_discovery` and `agent_optimizations` (all off by default). Connect agents to the ordinary aggregate MCP endpoint. Backend-specific endpoints omit these commands. Keep the management endpoint separate for publishing modules and binding hooks. Allow only reviewed read tools in `module_chain_tools` and opt eligible reads into `singleflight` separately.
+
+| MCP tool | Example arguments |
+| --- | --- |
+| `gateway_optimizations_search` | `{"query":"atlas","limit":10}` |
+| `gateway_optimization_run` | `{"name":"atlas_project_search","data":{"project":"my-project","query":"Router"}}` |
+| `gateway_optimization_run` | `{"name":"agmemory_capabilities","data":{}}` |
+| `gateway_chains_suggest` | `{"tool":"code-atlas.list_projects","limit":3}` |
+
+Search with `{}` to see published modules and their input schemas, hooks, singleflight and eligible chain tools. The limit is 1–20 per group (default 10). Narrow the query if `truncated` is true. The examples require the pilot publications and an exact registered project name. Run accepts only published modules and rechecks read permissions. Drafts and management writes stay private.
+
+In the pilot, the `defaults` before-hook on `code-atlas.search_nodes` and `code-atlas.search_checkout_nodes` adds `compact:true` only when omitted. For full results call the underlying tool through Gateway with `"compact":false`. A direct connection to the backend bypasses Gateway hooks.
+
+Enable `chain_suggestions` separately for suggestions (limit 1–5, default 3). Without an explicit `_meta["ag-mcp-gateway/task-id"]` or trace, `workflow_tags` estimates a workflow within one stdio bridge and session. A 10-second idle gap ends the group. Treat `task_source=bridge` as a heuristic. Suggestions require at least two settled groups with the same 2–4 sequential successful reads in recent journal history. Overlaps, longer groups, joined calls and module steps are excluded. Suggestions are never saved or run automatically.
+
+Verify actual use in the call journal. Check `outcome=ok`, `before_hook_applied` and `before_hook_changed` (or the matching `after_` fields). An explicit `compact:false` can yield applied=true and changed=false. Group `module_step=true` events by `operation_id`. Singleflight shares eligible identical concurrent reads. Look for `joined=true` and compare the process counters `received`, `upstream` and `merged`. `upstream_output_bytes_avoided_estimate` estimates response bytes avoided on successful joins.
+
+### Built-in Atlas workflows and usage
+
+Enable `atlas_workflows` to discover additional schemas through `gateway_optimizations_search`. Allow required code-atlas reads in `module_chain_tools` for checkout search and description, get_checkout_map, get_data_job, get_checkout_code_health_record and compare_checkout_code_health. Each step needs an available, permitted tool. Stored publications take precedence on name collisions. Example for `gateway_optimization_run`:
+
+```json
+{"name":"atlas_checkout_batch_search","data":{"sessionId":"…","snapshotId":"…","queries":["Router","Profile"]}}
+```
+
+- Batches accept up to four queries. `atlas_checkout_search_describe` describes a unique exact name in a complete result. Check candidates on ambiguity.
+- `atlas_checkout_wait_search` bounds map waiting. `atlas_data_job_wait` checks an existing job. Inspect status before retrying.
+- `atlas_checkout_describe`, `atlas_checkout_health` and `atlas_checkout_health_compare` support compact results. Check gatewayProjection.omitted and retry with full=true for details. Health reads require a saved recordId. Create assessments separately in Atlas.
+- Use `patterns=true` on `gateway_chains_suggest` for windows of 2–5 steps in longer groups. Support counts groups and observations counts disjoint occurrences. Five-step patterns are observational only.
+- The empty-by-default `read_cache` accepts agmemory.memory_capabilities and agmemory.knowledge_capabilities. Entries last up to 10 seconds within one bridge. Map data remains uncached.
+
+The /modules panel summarizes up to the last 1 MiB since profile startup. Mark probes with MCP metadata `_meta["ag-mcp-gateway/diagnostic"]=true` to exclude them from usage. This is a client declaration. Catalog versions refer to the server. Size savings measure JSON for the same result. Measure latency and token costs separately.

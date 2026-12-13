@@ -1,22 +1,20 @@
 """Propose reusable read-only modules from repeated, correlated MCP calls."""
 
 import asyncio
-import re
 from collections import Counter
 from datetime import datetime, timezone
 from hashlib import sha256
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .chain_patterns import Evidence, Signature, mine_patterns
 from .module_registry import Module
 from .profile import ToolName
 from .telemetry import Journal
 from .tool_feedback import FeedbackError
+from .workflow_tags import QUIET_SECONDS as _QUIET_SECONDS
 
-_TRACE = re.compile(r"[a-f0-9]{32}")
-_READ_BYTES = 1024 * 1024
 _MIN_SUPPORT = 2
-_QUIET_SECONDS = 10
 _ATLAS_LIST = "code-atlas.list_projects"
 _ATLAS_SEARCH = "code-atlas.search_nodes"
 _ATLAS_DESCRIBE = "code-atlas.describe_node"
@@ -28,63 +26,20 @@ class SuggestChains(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     tool: ToolName
     limit: int = Field(default=3, ge=1, le=5, strict=True)
+    patterns: bool = Field(default=False, strict=True, description=(
+        "Rank contiguous windows of 2–5 reads, including partial workflows. "
+        "Return observed time and bytes, not estimates of savings. Five-step patterns are advisory only."
+    ))
 
 
 def observed_chains(
     journal: Journal, eligible: set[str], anchor: str, retention_days: int, now: float,
+    active_tags: frozenset[str] = frozenset(),
 ) -> tuple[Counter[tuple[str, ...]], int]:
-    """Count settled sequences of two to four manual calls in the retained window."""
-    tasks = {}
-    cutoff = now - retention_days * 86400
-    for event in journal.newest_events(_READ_BYTES):
-        task = event.get("task_tag")
-        kind = "task" if task is not None else "trace"
-        identity = task if task is not None else event.get("trace_id")
-        if not isinstance(identity, str) or not _TRACE.fullmatch(identity) or identity == "0" * 32:
-            continue
-        calls = tasks.setdefault((kind, identity), [])
-        if len(calls) == 5:
-            continue
-        calls.append({key: event.get(key) for key in
-                      ("tool", "outcome", "joined", "module_step", "duration_ms", "at")})
-
-    counts = Counter()
-    samples = 0
-    for events in tasks.values():
-        signature = sequential_signature(events, eligible, cutoff, now - _QUIET_SECONDS)
-        if signature is not None and signature[0] == anchor:
-            counts[signature] += 1
-            samples += 1
-    return counts, samples
-
-
-def sequential_signature(
-    events: list[dict], eligible: set[str], cutoff: float, settled: float,
-) -> tuple[str, ...] | None:
-    """Reject failed, joined, overlapping, stale and automatically replayed traces."""
-    if not 2 <= len(events) <= 4:
-        return None
-    tools = []
-    previous = cutoff
-    for event in reversed(events):
-        tool = event.get("tool")
-        duration = event.get("duration_ms")
-        if (not isinstance(tool, str) or tool not in eligible or event.get("outcome") != "ok"
-                or event.get("joined") is not False or event.get("module_step")
-                or type(duration) not in (int, float) or not 0 <= duration < 300_000):
-            return None
-        try:
-            at = datetime.fromisoformat(event["at"])
-            if at.tzinfo is None:
-                return None
-            finished = at.timestamp()
-        except (KeyError, TypeError, ValueError, OverflowError, OSError):
-            return None
-        if finished > settled or finished - duration / 1000 < previous - 0.002:
-            return None
-        tools.append(tool)
-        previous = finished
-    return tuple(tools)
+    """Keep the original whole-task counter for consumers comparing historical 2–4 call baselines."""
+    patterns, samples = mine_patterns(journal, eligible, anchor, now - retention_days * 86400,
+                                      now - _QUIET_SECONDS, active_tags, "exact")
+    return Counter({tools: row.support for tools, row in patterns.items()}), samples
 
 
 def atlas_bindings(tools: tuple[str, ...]) -> dict[int, list[dict]]:
@@ -129,6 +84,26 @@ def module_draft(tools: tuple[str, ...], bindings: dict[int, list[dict]] | None 
     return module.model_dump(exclude_none=True)
 
 
+def _proposal(tools: Signature, row: Evidence, detailed: bool) -> dict:
+    """Expose aggregate observations only. A draft can contain at most four MCP reads."""
+    suggestion = {"tools": list(tools), "support": row.support}
+    bindings = atlas_bindings(tools)
+    if len(tools) <= 4:
+        suggestion["module_draft"] = module_draft(tools, bindings)
+        if bindings:
+            fields = ["projectId", "query"] if tools[0] == _ATLAS_SEARCH else ["project", "query"]
+            suggestion["inputs"] = dict.fromkeys(fields, "string")
+    if detailed:
+        suggestion.update(
+            observations=row.observations,
+            observed_duration_ms=round(row.duration_ms, 2),
+            observed_result_bytes=row.result_bytes,
+            draft_supported=len(tools) <= 4,
+            binding_source="atlas_template" if bindings else "none",
+        )
+    return suggestion
+
+
 class ChainSuggestions:
     """Serve a bounded read-only recommendation tool on the management endpoint."""
 
@@ -162,24 +137,22 @@ class ChainSuggestions:
             return result
         if self._scan is not None and not self._scan.done():
             raise FeedbackError("Chain history is being read. Retry the suggestion request.")
+        now = datetime.now(timezone.utc).timestamp()
+        cutoff = now - self.router.profile.log_retention_days * 86400
         self._scan = asyncio.create_task(asyncio.to_thread(
-            observed_chains, self.router.telemetry.journal, eligible, request.tool,
-            self.router.profile.log_retention_days, datetime.now(timezone.utc).timestamp(),
+            mine_patterns, self.router.telemetry.journal, eligible, request.tool, cutoff,
+            now - _QUIET_SECONDS, self.router.workflow_tags.active_tags(), "all" if request.patterns else "long",
         ))
-        counts, samples = await asyncio.shield(self._scan)
+        patterns, samples = await asyncio.shield(self._scan)
         if self.router.catalog_revision != revision:
             raise FeedbackError("Catalog changed while reading chain history. Retry the suggestion request.")
         eligible = self.eligible()
         result["matching_traces"] = samples
-        for tools, support in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
-            if support < _MIN_SUPPORT or not all(name in eligible for name in tools):
+        for tools in sorted(patterns, key=lambda names: patterns[names].rank(names)):
+            row = patterns[tools]
+            if row.support < _MIN_SUPPORT or not all(name in eligible for name in tools):
                 continue
-            bindings = atlas_bindings(tools)
-            suggestion = {"tools": list(tools), "support": support, "module_draft": module_draft(tools, bindings)}
-            if bindings:
-                fields = ["projectId", "query"] if tools[0] == _ATLAS_SEARCH else ["project", "query"]
-                suggestion["inputs"] = dict.fromkeys(fields, "string")
-            result["suggestions"].append(suggestion)
+            result["suggestions"].append(_proposal(tools, row, request.patterns))
             if len(result["suggestions"]) == request.limit:
                 break
         return result

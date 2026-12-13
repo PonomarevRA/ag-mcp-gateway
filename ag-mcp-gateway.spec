@@ -1,15 +1,32 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
+# Keep optional cluster dependencies out even when freezing from a developer environment.
+assets = Path(SPECPATH) / "gateway" / "assets"
+local_data = []
+for item in sorted(assets.iterdir()):
+    if item.name.startswith("enterprise-admin."):
+        continue
+    target = Path("gateway/assets")
+    if item.is_dir():
+        target /= item.name
+    local_data.append((str(item), str(target)))
+
 a = Analysis(
     ['gateway/__main__.py'],
     pathex=[],
     binaries=[],
-    datas=[("gateway/assets", "gateway/assets")],
+    datas=local_data,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        "gateway.enterprise", "gateway.enterprise_admin", "gateway.enterprise_policy",
+        "gateway.enterprise_store", "gateway.enterprise_telemetry", "gateway.oidc",
+        "redis", "prometheus_client", "opentelemetry", "fakeredis",
+    ],
     noarchive=False,
     optimize=0,
 )

@@ -45,6 +45,21 @@ def definition(identity, *steps):
     return Module.model_validate({"id": identity, "title": identity, "steps": list(steps)})
 
 
+def test_argument_defaults_preserve_caller_choices():
+    """Compact mode is opt-out and never removes unrelated arguments or mutates input."""
+    module = definition("compact", {"op": "defaults", "values": {"compact": True}})
+    args = {"query": "Atlas", "limit": 1}
+    assert run_local(module, args) == {**args, "compact": True}
+    assert "compact" not in args
+    for value in (False, None, True):
+        explicit = {**args, "compact": value}
+        assert run_local(module, explicit) == explicit
+    with pytest.raises(ModuleError):
+        run_local(module, [])
+    with pytest.raises(ValidationError):
+        definition("empty", {"op": "defaults", "values": {}})
+
+
 def test_local_pipeline():
     """Compose filtering, a numeric reduction, comparison and a projected result."""
     module = definition(

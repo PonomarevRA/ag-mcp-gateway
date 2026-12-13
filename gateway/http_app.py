@@ -9,6 +9,7 @@ from hmac import compare_digest
 from html import escape
 from pathlib import Path
 from secrets import token_urlsafe
+from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 from mcp import types
@@ -21,14 +22,16 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
+from .agent_optimizations import AgentOptimizations
+from .catalog_updates import CATALOG_META, CatalogVersions
 from .connection_diagnostics import FAILURE_LABELS, docker_recovery
 from .connections import ReauthorizationError
 from .credential_ui import CredentialsUI, LIVE_SETTINGS_HTML, SECURE_HTML, read_form
 from .dashboard import CATALOG_PAGE_SIZE, STYLE, catalog_url, render, render_statistics
 from .diagnostic_page import DiagnosticPage
+from .http_access import access_info
 from .management import Management
 from .mcp_server import ToolSort, make_server, requested_sort
-from .mock_test_page import MockTestPage
 from .module_data import ModuleError
 from .module_page import ModulePage, inactive_modules_page
 from .profile import StdioBackend, mcp_path
@@ -40,6 +43,9 @@ from .trace_context import with_http_trace
 from .ui_locale import BrowserLocale, tr
 from .ui_shell import LOGO, SECTIONS, shell
 from .workspace import WORKSPACE_SCRIPT
+
+if TYPE_CHECKING:
+    from .corporate import CorporateAccess
 
 
 _LOG = logging.getLogger("gateway")
@@ -141,9 +147,19 @@ async def maintain_mock_reports(service):
 
 
 def create_app(router, port: int, token: str | None, *, settings=None, skill_store=None, feedback=None,
-               technical=None, mock_tests=None):
-    """Attach MCP, status JSON and credential management to one local profile."""
+               technical=None, mock_tests=None, additions=None, corporate: "CorporateAccess | None" = None,
+               enterprise=None):
+    """Share stateless MCP dispatch while keeping corporate and local routes separate."""
     origin = f"http://127.0.0.1:{port}"
+    if router.profile.oidc_only != (enterprise is not None):
+        raise ValueError("OIDC-only profiles require enterprise authorization")
+    if enterprise is not None and (corporate is None or enterprise.router is not router):
+        raise ValueError("enterprise service must own this corporate router")
+    if corporate is not None:
+        corporate.validate(router.profile, token)
+        if additions is not None or settings is not None or router.modules is not None:
+            raise ValueError("corporate configuration must be immutable")
+        origin = "https://" + corporate.host
     credentials = CredentialsUI(router.connections, origin, bool(token))
     telemetry_api = TelemetryAPI(router.telemetry, technical) if technical is not None else None
     diagnostics = DiagnosticPage(telemetry_api, router.profile) if telemetry_api is not None else None
@@ -158,7 +174,14 @@ def create_app(router, port: int, token: str | None, *, settings=None, skill_sto
                             csrf=credentials.csrf if token else None, bridge_enabled=bridge_enabled,
                             mock_tests=mock_tests)
     modules = ModulePage(management.modules, origin, credentials.csrf) if bridge_enabled and management.modules else None
-    test_page = MockTestPage(mock_tests, origin, credentials.csrf) if mock_tests is not None else None
+    optimizations = None
+    if modules is not None and router.profile.agent_optimizations:
+        optimizations = AgentOptimizations(management)
+    test_page = None
+    if mock_tests is not None:
+        from .mock_test_page import MockTestPage
+
+        test_page = MockTestPage(mock_tests, origin, credentials.csrf)
     docker_backends = tuple(name for name, config in router.profile.backends.items()
                             if isinstance(config, StdioBackend) and config.docker_cli is not None)
     backend_status_tool = types.Tool(
@@ -168,32 +191,75 @@ def create_app(router, port: int, token: str | None, *, settings=None, skill_sto
         annotations=types.ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )
 
-    def mcp_surface(backend: str | None = None):
+    def published_tools():
+        """Use identical aggregate-only additions for listing and version checks."""
+        if optimizations is not None:
+            published = optimizations.published_tools()
+        else:
+            published = modules.service.published_tools() if modules is not None else ()
+        if docker_backends and all(tool.name != backend_status_tool.name for tool in published):
+            return (*published, backend_status_tool)
+        return published
+
+    versions = CatalogVersions(router, published_tools)
+    if optimizations is not None:
+        optimizations.catalog_version = lambda: versions.version(None)
+    health = replica = None
+    if corporate is not None:
+        from .replica_catalog import ReplicaCatalog
+        from .replica_health import ReplicaHealth
+
+        health = ReplicaHealth(router)
+        replica = ReplicaCatalog(router, versions)
+
+    async def catalog_revision(request):
+        """Return an opaque fingerprint without leaking tools from a different scope."""
+        backend = request.query_params.get("backend")
+        if backend is not None and backend not in router.profile.backends:
+            return PlainTextResponse("Unknown MCP backend", status_code=404)
+        version = replica.version(backend, request.scope["grants"]) if enterprise else versions.version(backend)
+        return JSONResponse({"version": version}, headers={"Cache-Control": "no-store"})
+
+    def mcp_surface(*, scoped=False):
         """Bind one stateless MCP server to the whole profile or one configured backend."""
         async def catalog(cursor, meta):
             """List current tools without allowing a cursor to cross scopes."""
             sort = requested_sort(meta)
-            if backend is None:
-                published = modules.service.published_tools() if modules is not None else ()
-                if docker_backends and all(tool.name != backend_status_tool.name for tool in published):
-                    published = (*published, backend_status_tool)
-                page = router.visible_page(cursor, published=published, sort=sort)
+            backend = server.request_context.request.path_params["backend"] if scoped else None
+            if replica is not None:
+                grants = server.request_context.request.scope["grants"] if enterprise else None
+                page = replica.page(backend, cursor, grants)
+            elif backend is None:
+                page = router.visible_page(cursor, published=published_tools(), sort=sort)
             else:
                 page = router.backend_page(backend, cursor, sort=sort)
             if management.discovery is not None:
                 management.discovery.decorate(page.tools, backend=backend)
+            if optimizations is not None and backend is None and replica is None:
+                optimizations.decorate(page.tools)
+            if meta is not None and (meta.model_extra or {}).get(CATALOG_META) is True:
+                version = replica.version(backend, grants) if enterprise else versions.version(backend)
+                page.meta = {**(page.meta or {}), CATALOG_META: version}
             return page
 
         async def call(params):
             """Preserve request metadata and delegate to the shared policy and transport."""
             metadata = params.meta.model_dump(by_alias=True, exclude_none=True) if params.meta is not None else None
             request = server.request_context.request
+            backend = request.path_params["backend"] if scoped else None
             if isinstance(request, Request):
                 metadata = with_http_trace(metadata, request.headers)
             arguments = params.arguments or {}
+            if enterprise is not None:
+                return await enterprise.tool(request, backend, params.name, arguments, metadata)
             if backend is not None:
                 return await router.call_backend(backend, params.name, arguments, metadata=metadata)
-            if modules is not None and params.name in modules.service.registry.state.publications:
+            if optimizations is not None and params.name in optimizations.reserved:
+                if params.name != backend_status_tool.name:
+                    return await optimizations.call(params.name, arguments, metadata)
+            elif modules is not None and params.name in modules.service.registry.state.publications:
+                if optimizations is not None:
+                    return await optimizations.run(params.name, arguments, metadata)
                 return await modules.service.run_published(params.name, arguments, metadata)
             if docker_backends and params.name == backend_status_tool.name:
                 if arguments:
@@ -208,9 +274,7 @@ def create_app(router, port: int, token: str | None, *, settings=None, skill_sto
         server = make_server(catalog, call, forward_catalog_meta=True)
         return server
 
-    servers = {"mcp_manager": mcp_surface()}
-    for backend in router.profile.backends:
-        servers[f"backend:{backend}"] = mcp_surface(backend)
+    servers = {"mcp_manager": mcp_surface(), "scoped_manager": mcp_surface(scoped=True)}
     if bridge_enabled:
         servers["management_manager"] = management.server()
 
@@ -222,9 +286,17 @@ def create_app(router, port: int, token: str | None, *, settings=None, skill_sto
             events.emit("INFO", "service", "service.starting", "Gateway profile is starting.")
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(router.running())
+            if enterprise is not None:
+                await stack.enter_async_context(enterprise.running(health))
+            if health is not None:
+                for name in router.profile.backends:
+                    watcher = asyncio.create_task(health.watch(name))
+                    stack.push_async_callback(stop_maintenance, watcher)
+            if additions is not None and token and settings is not None:
+                await stack.enter_async_context(additions.running(router, settings))
             enrichment = asyncio.create_task(router.keywords.run())
             stack.push_async_callback(stop_maintenance, enrichment)
-            if telemetry_api is not None:
+            if telemetry_api is not None or corporate is not None:
                 cleanup = asyncio.create_task(maintain_call_journal(router.telemetry.journal,
                                                                    router.profile.log_retention_days))
                 stack.push_async_callback(stop_maintenance, cleanup)
@@ -259,6 +331,9 @@ def create_app(router, port: int, token: str | None, *, settings=None, skill_sto
 
         async def __call__(self, scope, receive, send):
             """Dispatch through the SDK manager owned by this request's lifespan."""
+            if self.manager_key == "scoped_manager" and scope["path_params"]["backend"] not in router.profile.backends:
+                await PlainTextResponse("Unknown MCP backend", status_code=404)(scope, receive, send)
+                return
             manager = scope.get("state", {}).get(self.manager_key)
             if manager is None:
                 response = PlainTextResponse("MCP gateway is unavailable", status_code=503)
@@ -267,7 +342,7 @@ def create_app(router, port: int, token: str | None, *, settings=None, skill_sto
             await manager.handle_request(scope, receive, send)
 
     def add_backend_addresses(snapshot):
-        """Advertise configured loopback addresses even while a backend reconnects."""
+        """Advertise configured client addresses even while a backend reconnects."""
         for item in snapshot["connections"]:
             item["mcp_url"] = origin + mcp_path(router.profile.endpoint_key, item["name"])
         return snapshot
@@ -421,8 +496,21 @@ def create_app(router, port: int, token: str | None, *, settings=None, skill_sto
         return Response(LOGO.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ', 1),
                         media_type="image/svg+xml", headers={"X-Content-Type-Options": "nosniff"})
 
+    async def local_permissions(_request):
+        """Keep the loopback owner in control by default."""
+        return access_info("admin", "local")
+
     routes = [
         Route(mcp_path(router.profile.endpoint_key), McpEndpoint("mcp_manager")),
+        Route(mcp_path(router.profile.endpoint_key, "{backend}"), McpEndpoint("scoped_manager")),
+        Route(f"/api/catalog-revision/{router.profile.endpoint_key}", catalog_revision),
+    ]
+    if corporate is not None:
+        from .corporate import corporate_app
+
+        return corporate_app(router, corporate, token, lifespan, routes, status, health, enterprise)
+    routes += [
+        Route("/api/access", local_permissions),
         Route("/", overview),
         Route("/catalog", overview),
         Route("/tools", overview),
@@ -441,8 +529,6 @@ def create_app(router, port: int, token: str | None, *, settings=None, skill_sto
         Route("/workspace.js", workspace_script),
         Route("/gateway.svg", logo),
     ]
-    for backend in router.profile.backends:
-        routes.append(Route(mcp_path(router.profile.endpoint_key, backend), McpEndpoint(f"backend:{backend}")))
     if management.csrf is not None:
         routes.append(Route("/settings", management.submit, methods=["POST"]))
     if bridge_enabled:

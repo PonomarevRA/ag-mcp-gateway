@@ -12,7 +12,8 @@ from .module_data import (ModuleError, array_required, bounded_json, contains, d
 from .schema_checks import SchemaChecks
 from .session_context import TASK_META, session_attribution, task_tag
 from .trace_context import TraceContext
-from .module_registry import (ActivateHook, Aggregate, Bind, Call, Compare, Containment, Delete, Find,
+from .telemetry import DIAGNOSTIC_META
+from .module_registry import (ActivateHook, Aggregate, Bind, Call, Compare, Containment, Defaults, Delete, Find,
                               HookCapability, ListModules, Math, Module, Object, PinHook, Run, Save,
                               Select, SetGenerations)
 
@@ -44,6 +45,9 @@ class Pipeline:
             return self.get(step.source)
         if isinstance(step, Object):
             return {key: self.get(path) for key, path in step.fields.items()}
+        if isinstance(step, Defaults):
+            # The caller wins even for false, null or an explicitly empty collection.
+            return {**step.values, **object_required(self.context["value"])}
         if isinstance(step, Find):
             return self.find(step)
         if isinstance(step, Compare):
@@ -208,7 +212,7 @@ class ModuleService:
             for name, publication in sorted(state.publications.items())
         )
 
-    async def run_published(self, name: str, data: dict, metadata=None) -> types.CallToolResult:
+    async def run_published(self, name: str, data: dict, metadata=None, *, catalog_version=None) -> types.CallToolResult:
         """Execute one published snapshot after checking its inputs and all current read permissions."""
         state = self.registry.state
         publication = state.publications.get(name)
@@ -256,7 +260,9 @@ class ModuleService:
                                             input_bytes, output_bytes, track_tool=name in self.registry.state.publications,
                                             session_tag=session_tag, task_tag=workflow_tag,
                                             trace_id=trace.trace_id if trace else None, module_step=True,
-                                            operation_id=operation_id)
+                                            operation_id=operation_id, optimization="run",
+                                            diagnostic=(metadata or {}).get(DIAGNOSTIC_META) is True,
+                                            catalog_version=catalog_version)
 
     async def run_logged(self, module: Module, data, metadata, revision: int, operation_id: str):
         """Run a single module revision and correlate its lifecycle and upstream calls."""

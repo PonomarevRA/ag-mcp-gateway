@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Управление доступом · AG Gateway</title>
+  <link rel="stylesheet" href="/admin/primitives.css">
+  <link rel="stylesheet" href="/admin/style.css">
+  <script type="module" src="/admin/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap row">
+      <strong class="brand"><svg aria-hidden="true" viewBox="0 0 32 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="3" width="26" height="26" rx="8"/><path d="M10 22V10h12v12M16 10v12"/></svg>AG Gateway</strong>
+      <button id="logout" class="ag-button ag-button--quiet" hidden>Выйти</button>
+    </div>
+  </header>
+  <main class="wrap">
+    <section id="entry" class="card">
+      <p class="eyebrow">Панель администратора</p>
+      <h1>Управление доступом</h1>
+      <p id="entry-message" role="status">Проверяем настройки входа…</p>
+      <button class="ag-button ag-button--primary" id="login" hidden>Войти через SSO</button>
+    </section>
+    <div id="workspace" hidden>
+      <div class="row">
+        <h1>Управление доступом</h1>
+        <span id="sync"></span>
+      </div>
+      <p role="alert" id="notice"></p>
+      <section aria-labelledby="cluster-label" class="card">
+        <div class="row">
+          <h2 id="cluster-label">Реплики Gateway</h2>
+          <strong id="health"></strong>
+        </div>
+        <div id="replicas"></div>
+      </section>
+      <section aria-labelledby="policy-label" class="card">
+        <div class="row">
+          <h2 id="policy-label">Права групп</h2>
+          <span id="revision"></span>
+        </div>
+        <p>Права сотрудника из нескольких групп объединяются. Действует наибольшая квота. Персональное правило заменяет групповые права и квоту. Без подходящего правила доступ закрыт.</p>
+        <div class="editor">
+          <div class="rail">
+            <button id="add" class="ag-button">+ Добавить группу</button>
+            <nav id="groups" aria-label="Группы сотрудников"></nav>
+          </div>
+          <div>
+            <p id="empty">Групп пока нет. Добавьте группу из корпоративного каталога.</p>
+            <div class="ag-section-stack" id="rule">
+              <div class="fields">
+                <label>Группа в токене SSO<input id="group" autocomplete="off" required maxlength="160" spellcheck="false"></label>
+                <label>Запросов MCP в минуту<input type="number" inputmode="numeric" id="rpm" min="1" max="100000" required></label>
+              </div>
+              <p>Квота действует на одного сотрудника сразу на всех репликах.</p>
+              <div class="row">
+                <h3>Разрешённые инструменты</h3>
+                <span id="total"></span>
+              </div>
+              <label class="filter">Поиск по серверу или инструменту<input id="filter" type="search" autocomplete="off"></label>
+              <div id="servers"></div>
+              <button id="remove" class="ag-button ag-button--quiet">Удалить группу</button>
+            </div>
+          </div>
+        </div>
+        <div class="row footer">
+          <strong id="draft" role="status"></strong>
+          <div class="actions">
+            <button id="reset" class="ag-button">Загрузить заново</button>
+            <button id="save" class="ag-button ag-button--primary" disabled>Проверить изменения</button>
+          </div>
+        </div>
+      </section>
+    </div>
+    <noscript>Для управления доступом включите JavaScript.</noscript>
+  </main>
+  <dialog id="confirm" aria-labelledby="confirmation">
+    <h2 id="confirmation">Применить изменения?</h2>
+    <div id="summary"></div>
+    <div class="actions">
+      <button class="ag-button" id="cancel" autofocus>Отмена</button>
+      <button class="ag-button ag-button--primary" id="apply">Применить</button>
+    </div>
+  </dialog>
+</body>
+</html>

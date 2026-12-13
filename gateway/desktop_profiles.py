@@ -179,13 +179,21 @@ def persist_profile(path: Path, body: bytes, entries: dict[str, str], keychain_f
         raise
 
 
-def desktop_command(args, stdin, output, token_store, *, apply_port=None) -> None:
+def desktop_command(args, stdin, output, token_store, *, apply_port=None, apply_saved=None) -> None:
     """Serve native commands over local pipes and emit only explicitly requested data."""
     folder = args.profiles.expanduser()
     if args.action == "profiles":
         data = profile_inventory(folder)
-    elif args.action == "save":
-        data = save_profile(folder, stdin.buffer.read(_LIMIT + 1))
+    elif args.action in {"save", "apply"}:
+        if args.action == "save":
+            data = save_profile(folder, stdin.buffer.read(_LIMIT + 1))
+        else:
+            data = profile_summary(load_profile(folder, args.profile))
+        if apply_saved is not None and data["protected"]:
+            profile = load_profile(folder, data["name"])
+            data["application"] = apply_saved(args.state.expanduser() / profile.state_path, data["revision"])
+        elif args.action == "apply":
+            raise ValueError("Live additions require a protected profile.")
     elif args.action == "port":
         data = save_port(folder, stdin.buffer.read(_LIMIT + 1), apply=apply_port)
     else:

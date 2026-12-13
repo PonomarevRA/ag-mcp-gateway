@@ -2,6 +2,12 @@
 
 [Русский](Installation-ru.md) · [Wiki home](Home.md)
 
+## Local mode
+
+For a source installation, create an isolated Python 3.11+ environment and run `python -m pip install .`. The `ag-mcp-gateway serve` command binds to loopback and keeps owner administration. Configure a profile token for protected access. Redis, SSO, Prometheus and OpenTelemetry collectors are optional enterprise services. Logs and state stay local. Individual MCP servers may have their own dependencies.
+
+The standard Docker image and desktop build omit the Enterprise modules and panel. The Python package includes their source for optional installation and leaves them unloaded in local mode. See [Gateway Enterprise](Operations.md#gateway-enterprise) for corporate sign-in.
+
 ## Standalone on macOS
 
 Download the archive for your machine from the approved distribution channel. Check `uname -m` and verify the checksum with `shasum -a 256 <archive.zip>`. An x86-64 archive requires Rosetta on Apple Silicon. The binary and its `_internal` directory must stay together. No Python, Node.js or administrator installation is required for the extracted build.
@@ -38,10 +44,11 @@ For an upgrade, stop the old process with Ctrl+C, keep the profile and state dir
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -e '.[build,test]'
-python -m pytest -q
+python -m pip install -e '.[build]'
 python tools/build_standalone.py --output dist
 ```
+
+Run the full suite in a separate test environment with `python -m pip install -e '.[test]'` and `python -m pytest -q`. The test extra includes Enterprise dependencies and a Redis emulator. Building the archive only requires `.[build]`.
 
 Build with the intended interpreter architecture. The archive contains the executable, its runtime, README, wiki, example profiles and build metadata. For source-mode testing, use `python -m gateway --help`. Only report platform qualification for a build tested on that platform.
 

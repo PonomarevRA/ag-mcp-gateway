@@ -3,10 +3,11 @@
 from typing import Literal
 
 from mcp import McpError, types
-from mcp.server.lowlevel import Server
+from mcp.server.lowlevel import NotificationOptions, Server
 from mcp.server.stdio import stdio_server
 
-VERSION = "0.18.2"
+from . import VERSION
+
 _PAGE_SIZE = 100
 TOOL_SORT_META = "ag-mcp-gateway/sort"
 ToolSort = Literal["usage", "name"]
@@ -55,10 +56,10 @@ def catalog_window(total: int, cursor: str | None, revision: int, *,
     if cursor is not None:
         offset = cursor[len(prefix):]
         if not cursor.startswith(prefix) or not offset.isascii() or not offset.isdecimal() or len(offset) > 8:
-            raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="Invalid catalog cursor"))
+            raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="Invalid catalog cursor. Restart tools/list from the first page."))
         start = int(offset)
         if start % _PAGE_SIZE or not 0 < start < total:
-            raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="Invalid catalog cursor"))
+            raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="Invalid catalog cursor. Restart tools/list from the first page."))
     end = start + _PAGE_SIZE
     next_cursor = f"{prefix}{end}" if end < total else None
     return slice(start, end), next_cursor
@@ -71,7 +72,8 @@ def catalog_page(tools: list[types.Tool], cursor: str | None, revision: int) -> 
     return types.ListToolsResult(tools=tools[window], nextCursor=next_cursor)
 
 
-async def serve_stdio(server: Server) -> None:
+async def serve_stdio(server: Server, *, notify_tools: bool = False) -> None:
     """Run an MCP stdio connection with protocol output reserved for stdout."""
     async with stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+        options = NotificationOptions(tools_changed=notify_tools)
+        await server.run(read, write, server.create_initialization_options(notification_options=options))

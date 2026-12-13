@@ -358,3 +358,44 @@ def test_last_call_is_per_backend_and_independent_of_connection_state(tmp_path):
     assert active["status"] == "ready"
     assert datetime.fromisoformat(active["last_call_at"]).tzinfo == timezone.utc
     assert idle["status"] == "auth-rejected" and idle["last_call_at"] is None
+
+
+@pytest.mark.parametrize(("extra", "read_only", "expected"), [
+    ({}, True, 1),
+    ({"progressToken": "progress"}, True, 2),
+    ({"example.com/context": "custom"}, True, 2),
+    ({"ag-mcp-gateway/task-id": "specific"}, True, 2),
+    ({"ag-mcp-gateway/session": {"harness": "codex", "conversationId": "trial"}}, True, 2),
+    ({"traceparent": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"}, True, 2),
+    ({}, False, 2),
+])
+def test_stdio_attribution_and_singleflight(tmp_path, extra, read_only, expected):
+    """The bridge ID alone must not duplicate a shared read or erase either caller's accounting."""
+    from gateway.session_context import BRIDGE_SESSION_META
+
+    async def scenario():
+        """Overlap a local HTTP read with a request from a tagged stdio bridge."""
+        profile = Profile.model_validate({
+            "name": "test", "backends": {"a": {"transport": "stdio", "command": "unused"}},
+            "singleflight": ["a.read"],
+        })
+        telemetry = Telemetry(Journal(tmp_path, 8192))
+        router = Router(profile, telemetry)
+        session = SlowSession()
+        tool = types.Tool(name="read", inputSchema={"type": "object"},
+                          annotations=types.ToolAnnotations(readOnlyHint=read_only))
+        router.routes["a.read"] = Route(tool, session)
+        first = asyncio.create_task(router.call("a.read", {}))
+        await session.entered.wait()
+        metadata = {BRIDGE_SESSION_META: "1" * 32, **extra}
+        second = asyncio.create_task(router.call("a.read", {}, metadata=metadata))
+        await asyncio.sleep(0)
+        session.release.set()
+        results = await asyncio.gather(first, second)
+        assert all(not result.isError for result in results)
+        assert session.calls == expected
+        events = [json.loads(row) for row in (tmp_path / "calls.0.jsonl").read_text().splitlines()]
+        assert len(events) == 2
+        assert sum(bool(row.get("session_tag")) for row in events) == 1
+
+    asyncio.run(scenario())

@@ -19,6 +19,7 @@ LOG_FILE_MAX_BYTES = 50_000_000
 DEFAULT_LOG_RETENTION_DAYS = 1
 LOG_RETENTION_INTERVAL_SECONDS = 60
 _RETIRED_TOOL_LIMIT = 256
+DIAGNOSTIC_META = "ag-mcp-gateway/diagnostic"
 
 
 class Journal:
@@ -113,10 +114,12 @@ class Journal:
             sink.write(line)
 
     def recent_successes(self, max_bytes: int, limit: int) -> list[tuple[str, float]]:
-        """Read a bounded tail of retained successful non-joined journal events."""
+        """Recover real upstream timings without replay, probe or shared-response noise."""
         samples = []
         for event in self.newest_events(max_bytes):
             if event.get("outcome") != "ok" or event.get("joined") is not False:
+                continue
+            if event.get("diagnostic") or event.get("cache_hit"):
                 continue
             name, elapsed = event.get("tool"), event.get("duration_ms")
             if (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) and "." in name and
@@ -203,6 +206,8 @@ class Counts:
     received: int = 0
     upstream: int = 0
     merged: int = 0
+    singleflight_candidates: int = 0
+    cache_hits: int = 0
     denied: int = 0
     errors: int = 0
     input_tokens_estimate: int = 0
@@ -212,15 +217,18 @@ class Counts:
     latency_sum_ms: float = 0
     latency_max_ms: float = 0
 
-    def add_call(self, outcome, elapsed_ms, merged, input_bytes, output_bytes):
-        """Record an inbound completion and charge savings only to a joined request."""
+    def add_call(self, outcome, elapsed_ms, merged, input_bytes, output_bytes, *,
+                 cache_hit=False, singleflight_candidate=False):
+        """Keep cache hits separate from joined calls, counting avoided bytes only once."""
         self.received += 1
         self.merged += int(merged)
+        self.singleflight_candidates += int(singleflight_candidate is True)
+        self.cache_hits += int(cache_hit is True)
         self.denied += int(outcome == "denied")
         self.errors += int(outcome not in {"ok", "denied", "cancelled"})
         self.input_tokens_estimate += (input_bytes + 3) // 4
         self.output_tokens_estimate += (output_bytes + 3) // 4
-        if merged and outcome == "ok":
+        if (merged or cache_hit is True) and outcome == "ok":
             self.upstream_output_bytes_avoided_estimate += output_bytes
         self.timed += 1
         self.latency_sum_ms += elapsed_ms
@@ -252,6 +260,11 @@ class Telemetry:
     def register_backends(self, names: Iterable[str]) -> None:
         """Limit process-lifetime rollups to the configured backend identities."""
         self._backends = {name: Counts() for name in names}
+
+    def add_backends(self, names: Iterable[str]) -> None:
+        """Retain lifetime counters of existing backends when extending a running profile."""
+        for name in names:
+            self._backends.setdefault(name, Counts())
 
     def statistics(self, backend: str | None = None) -> dict:
         """Summarize the gateway or one configured backend independently of the catalog page."""
@@ -296,20 +309,23 @@ class Telemetry:
 
     def completed(self, tool, outcome, elapsed_ms, merged, input_bytes, output_bytes, *,
                   session_tag=None, task_tag=None, trace_id=None, error_code=None, track_tool=True,
-                  module_step=False, operation_id=None):
-        """Update rollups and append one sanitized event per inbound request."""
+                  module_step=False, operation_id=None, task_source: str | None = None,
+                  before_hook_changed: bool | None = None, after_hook_changed: bool | None = None,
+                  cache_hit: bool | None = None, singleflight_candidate: bool = False,
+                  diagnostic: bool = False, optimization: str | None = None,
+                  projection_saved_bytes: int | None = None, catalog_version: str | None = None):
+        """Record one outcome. Omit hook and cache flags for stages that were skipped."""
         duration = round(elapsed_ms, 2)
-        if self.history is not None and outcome == "ok" and not merged:
+        if self.history is not None and outcome == "ok" and not merged and not cache_hit and not diagnostic:
             self.history.add(tool, duration)
-        self.total.add_call(outcome, elapsed_ms, merged, input_bytes, output_bytes)
         backend_counts = self._backends.get(tool.partition(".")[0])
-        if backend_counts is not None:
-            backend_counts.add_call(outcome, elapsed_ms, merged, input_bytes, output_bytes)
         counts = self.tools.get(tool)
         if counts is None and track_tool:
             counts = self.tools[tool] = Counts()
-        if counts is not None:
-            counts.add_call(outcome, elapsed_ms, merged, input_bytes, output_bytes)
+        for bucket in (self.total, backend_counts, counts):
+            if bucket is not None:
+                bucket.add_call(outcome, elapsed_ms, merged, input_bytes, output_bytes,
+                                cache_hit=cache_hit, singleflight_candidate=singleflight_candidate)
         event = {
             "at": datetime.now(timezone.utc).isoformat(),
             "tool": tool,
@@ -321,10 +337,31 @@ class Telemetry:
         }
         if error_code is not None:
             event["error_code"] = error_code
+        if isinstance(cache_hit, bool):
+            event["cache_hit"] = cache_hit
+        if singleflight_candidate is True:
+            event["singleflight_candidate"] = True
+        if diagnostic is True:
+            event["diagnostic"] = True
+        if optimization in ("search", "suggest", "run", "workflow"):
+            event["optimization"] = optimization
+        if type(projection_saved_bytes) is int and 0 <= projection_saved_bytes < 2 ** 63:
+            event["projection_saved_bytes"] = projection_saved_bytes
+        if isinstance(catalog_version, str) and re.fullmatch(r"[a-f0-9]{8,64}", catalog_version):
+            event["catalog_version"] = catalog_version
         if session_tag is not None:
             event["session_tag"] = session_tag
         if task_tag is not None:
             event["task_tag"] = task_tag
+            if task_source in ("bridge", "overlap", "overflow"):
+                event["task_source"] = task_source
+        # A successful identity transform is evidence of execution too.
+        if isinstance(before_hook_changed, bool):
+            event["before_hook_applied"] = True
+            event["before_hook_changed"] = before_hook_changed
+        if isinstance(after_hook_changed, bool):
+            event["after_hook_applied"] = True
+            event["after_hook_changed"] = after_hook_changed
         if trace_id is not None:
             event["trace_id"] = trace_id
         if operation_id is not None:

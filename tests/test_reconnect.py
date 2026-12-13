@@ -221,10 +221,22 @@ def test_agent_bridge_relist_keeps_already_dispatched_result(tmp_path, monkeypat
             """Send Bridge requests to the actual gateway handlers without opening a socket."""
             return httpx.AsyncClient(transport=httpx.ASGITransport(app=request_app), timeout=timeout)
 
-        async def exercise_bridge(server):
+        async def exercise_bridge(server, *, notify_tools):
+            """Supply an SDK request context for the bridge's per-session observer."""
+            from mcp.shared.memory import create_connected_server_and_client_session
+            assert notify_tools
+            async with create_connected_server_and_client_session(server) as session:
+                await exercise_calls(session)
+
+        async def exercise_calls(session):
             """Run the Bridge MCP handlers over its real HTTP client and gateway endpoint."""
-            list_tools = server.request_handlers[types.ListToolsRequest]
-            call_tool = server.request_handlers[types.CallToolRequest]
+            async def list_tools(request):
+                """Use typed requests so the SDK does not cache schemas across generations."""
+                return types.ServerResult(await session.send_request(types.ClientRequest(request), types.ListToolsResult))
+
+            async def call_tool(request):
+                """Preserve the original response type across the handoff."""
+                return types.ServerResult(await session.send_request(types.ClientRequest(request), types.CallToolResult))
 
             async def schema_type():
                 """Read the current value type advertised through the Bridge."""

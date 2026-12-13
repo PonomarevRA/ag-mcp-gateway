@@ -54,6 +54,7 @@ class StdioBackend(BackendOptions):
     args: list[str] = Field(default_factory=list)
     env_from: dict[EnvName, EnvName] = Field(default_factory=dict)
     requires_docker: bool = Field(default=False, strict=True)
+    design_hot_reload: bool = Field(default=False, strict=True)
 
     @property
     def docker_cli(self) -> str | None:
@@ -127,8 +128,11 @@ class Profile(BaseModel):
     listen_port: int | None = Field(default=None, ge=1, le=65535, strict=True)
     access_token_env: EnvName | None = None
     access_token_keychain: SecretKey | None = None
+    oidc_only: bool = Field(default=False, strict=True)
     management_bridge: bool = Field(default=False, strict=True)
     agent_discovery: bool = Field(default=False, strict=True)
+    agent_optimizations: bool = Field(default=False, strict=True)
+    atlas_workflows: bool = Field(default=False, strict=True)
     modules_enabled: bool = Field(default=False, strict=True)
     mock_tests_enabled: bool = Field(default=False, strict=True)
     chain_suggestions: bool = Field(default=False, strict=True)
@@ -141,6 +145,9 @@ class Profile(BaseModel):
     backends: dict[Identifier, Backend] = Field(max_length=32)
     denied: set[ToolName] = Field(default_factory=set)
     singleflight: set[ToolName] = Field(default_factory=set)
+    read_cache: set[Literal["agmemory.memory_capabilities", "agmemory.knowledge_capabilities"]] = Field(
+        default_factory=set,
+    )
 
     @property
     def endpoint_key(self) -> str:
@@ -173,7 +180,9 @@ class Profile(BaseModel):
     def validate_policy(self):
         """Require production authentication and validate configured tool policies."""
         has_token = self.access_token_env is not None or self.access_token_keychain is not None
-        if self.environment == "production" and not has_token:
+        if self.oidc_only and (self.environment != "production" or has_token):
+            raise ValueError("OIDC-only profiles require production without shared gateway tokens")
+        if self.environment == "production" and not has_token and not self.oidc_only:
             raise ValueError("production profile requires access_token_env or access_token_keychain")
         uses_keychain = any(isinstance(item, HttpBackend) and item.basic_keychain for item in self.backends.values())
         if uses_keychain and not has_token:
@@ -186,6 +195,10 @@ class Profile(BaseModel):
             raise ValueError("a profile requires at least one configured backend")
         if self.agent_discovery and not self.management_bridge:
             raise ValueError("agent_discovery requires management_bridge")
+        if self.agent_optimizations and not (self.agent_discovery and self.modules_enabled):
+            raise ValueError("agent_optimizations requires agent_discovery and modules_enabled")
+        if self.atlas_workflows and not self.agent_optimizations:
+            raise ValueError("atlas_workflows requires agent_optimizations")
         if self.module_chain_tools and not self.modules_enabled:
             raise ValueError("module_chain_tools requires modules_enabled")
         if self.chain_suggestions and not self.modules_enabled:
@@ -194,8 +207,19 @@ class Profile(BaseModel):
             raise ValueError("modules_enabled requires management_bridge")
         if self.skill_router is not None and not self.management_bridge:
             raise ValueError("skill_router requires management_bridge")
+        for name, backend in self.backends.items():
+            if isinstance(backend, StdioBackend) and backend.design_hot_reload:
+                if name != "ag-design" or not Path(backend.command).is_absolute() or backend.docker_cli:
+                    raise ValueError("design_hot_reload requires an absolute local ag-design stdio executable")
+                if "design_status" in backend.session_args:
+                    raise ValueError("design_hot_reload requires a parameterless design_status")
         if self.denied & self.singleflight:
             raise ValueError("denied and singleflight tool names overlap")
+        if self.read_cache:
+            if not has_token or not isinstance(self.backends.get("agmemory"), StdioBackend):
+                raise ValueError("read_cache requires a protected gateway and local AgMemory stdio")
+            if self.denied & self.read_cache:
+                raise ValueError("denied and read_cache tool names overlap")
         for name in self.denied | self.singleflight | self.module_chain_tools:
             namespace, separator, raw_name = name.partition(".")
             if not separator or not raw_name or namespace not in self.backends:

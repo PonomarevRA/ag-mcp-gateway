@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from mcp import ClientSession, types
 
 from .connection_diagnostics import ConnectionProbe, FAILURE_LABELS
+from .design_reload import BACKEND, DesignReload, UpdateRejected
 from .credentials import SecretStore, SecretStoreError, credential_account
 from .profile import HttpBackend, Profile, StdioBackend
 from .token_secrets import resolve_token
@@ -58,8 +59,9 @@ class Connection:
 class BackendConnections:
     """Load configured sessions, verify candidates and publish only active generations."""
 
-    def __init__(self, profile: Profile, publish, store: SecretStore | None, profile_file: str, *, technical=None):
-        """Bind credential identities and generation state to one immutable profile."""
+    def __init__(self, profile: Profile, publish, store: SecretStore | None, profile_file: str, *,
+                 technical=None, design_policy=None):
+        """Bind credential identities and generation state to one running profile."""
         self.profile = profile
         self.publish = publish
         self.store = store
@@ -72,12 +74,23 @@ class BackendConnections:
         self.workers: set[asyncio.Task] = set()
         self.rotations: dict[str, asyncio.Task] = {}
         self.closing = True
+        self.design = None
+        self.design_policy = design_policy
+
+    def update_status(self, name):
+        """Add installation state only for the opted-in backend."""
+        if name == BACKEND and self.design is not None:
+            return {"design_update": self.design.snapshot()}
+        return {}
 
     @asynccontextmanager
     async def running(self):
         """Start all workers and wait only for MCPs required by profile startup."""
         self.closing = False
         try:
+            config = self.profile.backends.get(BACKEND)
+            if isinstance(config, StdioBackend) and config.design_hot_reload:
+                self.design = DesignReload(config.command, self.profile.timeout_seconds, self.design_policy)
             required = []
             for name, config in self.profile.backends.items():
                 worker = self._start(name)
@@ -87,6 +100,9 @@ class BackendConnections:
                 if not config.background_startup:
                     required.append(worker)
             await asyncio.gather(*(worker.ready.wait() for worker in required))
+            # Required discovery advances the shared revision and would invalidate a concurrent probe.
+            if self.design:
+                self._track(self.design.watch(self))
             yield
         finally:
             self.closing = True
@@ -96,6 +112,7 @@ class BackendConnections:
                 task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
             self.active.clear()
+            self.design = None
 
     def _track(self, operation) -> asyncio.Task:
         """Keep a background transport or retirement task until it completes."""
@@ -104,10 +121,39 @@ class BackendConnections:
         task.add_done_callback(self.workers.discard)
         return task
 
-    def _start(self, name: str, authorization: str | None = None, *, wait_for_docker: bool = True) -> Connection:
+    async def add_backends(self, additions, verify, enable):
+        """Keep unverified connections off all public routes until every one is ready."""
+        if self.closing or self.active.keys() & additions.keys():
+            return False
+        candidates = {}
+        committed = False
+        try:
+            for name, config in additions.items():
+                candidates[name] = self._start(name, config=config)
+            async with asyncio.timeout(self.profile.timeout_seconds):
+                await asyncio.gather(*(worker.ready.wait() for worker in candidates.values()))
+            if any(not worker.live for worker in candidates.values()):
+                return False
+            await verify()
+            if self.closing or any(not worker.live for worker in candidates.values()):
+                return False
+            # The commit is synchronous so callers see one complete generation.
+            enable(additions)
+            self.active.update(candidates)
+            for name, worker in candidates.items():
+                self.publish(name, worker)
+            committed = True
+            return True
+        finally:
+            if not committed:
+                await asyncio.gather(*(self._stop(worker) for worker in candidates.values()))
+
+    def _start(self, name: str, authorization: str | None = None, *, wait_for_docker: bool = True,
+               config=None) -> Connection:
         """Start a candidate without changing active routes or stored credentials."""
         probe = ConnectionProbe()
-        config = self.profile.backends[name]
+        if config is None:
+            config = self.profile.backends[name]
         docker = config.docker_cli if isinstance(config, StdioBackend) else None
         worker = Connection(closed=probe.closed, awaiting_docker=wait_for_docker and docker is not None)
 
@@ -152,6 +198,8 @@ class BackendConnections:
                     update(name, None, {}, "credentials-missing")
                     return
                 header = f"Bearer {token}"
+            if name == BACKEND and self.design and self.active.get(name) is worker:
+                await self.design.remember_startup_file()
             await run_backend(name, config, self.profile.timeout_seconds, update, header, probe=probe)
 
         worker.task = self._track(run())
@@ -224,7 +272,10 @@ class BackendConnections:
         """Verify a candidate, then close it or publish it after any required Keychain write."""
         candidate = None
         activated = False
+        design = self.design if name == BACKEND else None
         try:
+            if design:
+                plan = await design.begin()
             candidate = self._start(name, authorization, wait_for_docker=False)
             await candidate.ready.wait()
             if not candidate.live:
@@ -246,14 +297,25 @@ class BackendConnections:
                     self.technical.connection(name, candidate.status, replacement=True)
                 return False
             old = self.active[name]
+            if design:
+                verified = await design.check(old, candidate, plan)
+                if self.closing:
+                    raise UpdateRejected("closing")
             self.active[name] = candidate
             activated = True
             self.publish(name, candidate)
+            if design:
+                design.activated(*verified)
             self._track(self._retire(old))
             if self.technical is not None:
                 self.technical.connection(name, "ready", replacement=True)
             return True
+        except UpdateRejected as error:
+            design.failed(str(error))
+            raise ReauthorizationError("connection-failed") from None
         except ReauthorizationError as error:
+            if design:
+                design.failed("connection_failed")
             if replace and self.technical is not None:
                 self.technical.connection(name, str(error), replacement=True)
             raise

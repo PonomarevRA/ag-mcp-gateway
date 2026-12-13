@@ -19,10 +19,17 @@ SAMPLE_DIGESTS = {
 }
 
 
+# Deployment fixtures are allowed only in the private tree, never in the public manifest.
+_REVIEWED_DIGESTS = {
+    **SAMPLE_DIGESTS,
+    "deploy/enterprise/company.json": "d9b4c88f859e34c38162e0e802086aa97e374c5967aba20603b0919a7322b81a",
+}
+
+
 def check_profile_data(path: str, data: bytes) -> None:
     """Pin approved examples and detect Gateway profiles saved under other JSON filenames."""
-    if path in SAMPLE_DIGESTS:
-        if sha256(data).hexdigest() != SAMPLE_DIGESTS[path]:
+    if path in _REVIEWED_DIGESTS:
+        if sha256(data).hexdigest() != _REVIEWED_DIGESTS[path]:
             raise ValueError(f"Synthetic example differs from reviewed contents: {path!r}")
         return
     try:
@@ -41,7 +48,7 @@ def git(*args: str) -> bytes:
 def check_entry(path: str, mode: str, oid: str) -> None:
     """Reject profile directories and Gateway-shaped JSON outside the approved examples."""
     parts = PurePosixPath(path.casefold()).parts
-    if path in SAMPLE_DIGESTS:
+    if path in _REVIEWED_DIGESTS:
         if mode not in {"100644", "100755"}:
             raise ValueError(f"Synthetic example must be a regular file: {path!r}")
         check_profile_data(path, git("cat-file", "blob", oid))

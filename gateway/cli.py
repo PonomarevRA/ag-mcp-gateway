@@ -13,34 +13,18 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
-import uvicorn
 from pydantic import TypeAdapter, ValidationError
 from filelock import FileLock, Timeout
 
+from . import VERSION
 from .autostart import change_running_port, start_locked, startup_lock, stop_running_profile
-from .bridge import bridge, read_status
 from .credentials import SecretStoreError
-from .demo import demo_server
-from .desktop_profiles import desktop_command
-from .hook_lifecycle import HOOK_ENV
-from .http_app import create_app
 from .keychain import MacKeychain
-from .mcp_server import VERSION, serve_stdio
-from .mock_test_git import export_git_catalog, import_git_catalog, read_git_catalog
-from .mock_test_worker import serve_mock_worker
-from .mock_tests import MockTests
-from .module_registry import ModuleRegistry
-from .policy_settings import ToolPolicySettings
-from .profile import HttpBackend, Profile, SecretKey, backend_client_name, load_profile
-from .router import Router
+from .profile import EnvName, HttpBackend, Profile, SecretKey, backend_client_name, load_profile, secret
 from .session_context import SessionContext, add_session_options, session_from_cli, task_tag
 from .skill_store import SkillStore
-from .skill_tools import SkillReference
-from .technical_events import TechnicalEvents
-from .technical_journal import TechnicalJournal
 from .telemetry import Journal, Telemetry
 from .token_secrets import resolve_token, valid_token
-from .tool_feedback import ToolFeedback
 
 _LOG = logging.getLogger("gateway")
 _LOG_MAX_LINE_BYTES = 64 * 1024
@@ -85,12 +69,22 @@ def parser() -> argparse.ArgumentParser:
     commands = root.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve", help="run the loopback gateway and dashboard")
     serve.add_argument("--allow-unauthenticated", action="store_true", help="permit local clients without a token")
+    corporate = commands.add_parser("serve-corporate", help="run a stateless HTTP replica behind a TLS ingress")
+    corporate.add_argument("--enterprise-config", type=Path, help="OIDC and shared policy settings for an oidc_only profile")
+    corporate.add_argument("--loopback", action="store_true", help="bind only 127.0.0.1 for a same-pod proxy")
+    corporate.add_argument("--public-host", required=True, help="exact external HTTPS authority, e.g. gateway.example.com")
+    corporate.add_argument("--admin-token-env", help="optional separate operator token environment variable")
+    corporate.add_argument("--max-inflight", type=int, default=128, help="concurrent MCP requests per replica")
     stdio = commands.add_parser("stdio", help="attach an MCP stdio client to the running gateway")
     add_session_options(stdio)
     stdio.add_argument("--backend", help="expose only one configured MCP backend")
     stdio.add_argument("--start-if-stopped", action="store_true",
                        help="start this protected profile on demand on macOS")
     commands.add_parser("mcp-bridge", help="attach the authenticated management MCP over stdio")
+    inventory = commands.add_parser("skills-inventory", help="compare explicit skill roots without installing")
+    inventory.add_argument("--root", action="append", required=True, metavar="CLIENT=DIRECTORY")
+    skills = commands.add_parser("skills-serve", help="run a pinned read-only skills backend over stdio")
+    skills.add_argument("manifest", type=Path)
     token_set = commands.add_parser("token-set", help="save one token in macOS Keychain using hidden input")
     token_set.add_argument("key", help="symbolic Keychain reference")
     tag = commands.add_parser("session-tag", help="derive the journal tag for a declared session")
@@ -116,7 +110,7 @@ def parser() -> argparse.ArgumentParser:
     mock_catalog.add_argument("action", choices=["export", "check", "import"])
     mock_catalog.add_argument("directory", type=Path)
     desktop = commands.add_parser("desktop", help="local desktop app operations")
-    desktop.add_argument("action", choices=["profiles", "save", "port", "token", "stop"])
+    desktop.add_argument("action", choices=["profiles", "save", "port", "token", "stop", "apply"])
     config = commands.add_parser("config", help="print a client configuration fragment")
     add_session_options(config)
     config_scope = config.add_mutually_exclusive_group()
@@ -129,6 +123,15 @@ def parser() -> argparse.ArgumentParser:
 
 def serve(args, profile: Profile, token: str | None, store: MacKeychain | None):
     """Lock the profile state and run the single local gateway process."""
+    import uvicorn
+    from .http_app import create_app
+    from .policy_settings import ToolPolicySettings
+    from .profile_additions import ProfileAdditions
+    from .router import Router
+    from .technical_events import TechnicalEvents
+    from .technical_journal import TechnicalJournal
+    from .tool_feedback import ToolFeedback
+
     if profile.environment == "production" and args.allow_unauthenticated:
         raise ValueError("production profiles cannot use --allow-unauthenticated")
     if not token and not args.allow_unauthenticated:
@@ -146,16 +149,21 @@ def serve(args, profile: Profile, token: str | None, store: MacKeychain | None):
         try:
             telemetry = Telemetry(journal, with_history=discovery_enabled, technical=events)
             router = Router(profile, telemetry, store=store, profile_file=str(profile_file.resolve()))
+            additions = ProfileAdditions(directory, profile_file.parent, profile) if token else None
             settings = ToolPolicySettings(router, directory / "tool-policy.json")
             skill_store = open_skills(args, profile) if profile.skill_router is not None and token else None
             if profile.modules_enabled and token:
+                from .module_registry import ModuleRegistry
+
                 router.modules = ModuleRegistry(router, directory / "modules.json")
             feedback = ToolFeedback(directory / "tool-feedback.sqlite3") if discovery_enabled else None
             mock_tests = None
             if profile.mock_tests_enabled and token:
+                from .mock_tests import MockTests
+
                 mock_tests = MockTests(router, directory / "mock-tests", executable())
             app = create_app(router, args.port, token, settings=settings, skill_store=skill_store,
-                             feedback=feedback, technical=technical, mock_tests=mock_tests)
+                             feedback=feedback, technical=technical, mock_tests=mock_tests, additions=additions)
             _LOG.info("Profile %s · http://127.0.0.1:%s/", profile.name, args.port)
             uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False, proxy_headers=False,
                         ws="none", log_level="warning", timeout_graceful_shutdown=10)
@@ -163,8 +171,52 @@ def serve(args, profile: Profile, token: str | None, store: MacKeychain | None):
             technical.close()
 
 
+def serve_corporate(args, profile: Profile) -> None:
+    """Start one replica without opening local profile editors, keychains or desktop integrations."""
+    import uvicorn
+    from .corporate import CorporateAccess
+    from .http_app import create_app
+    from .router import Router
+
+    if profile.oidc_only != (args.enterprise_config is not None):
+        raise ValueError("oidc_only and --enterprise-config must be enabled together")
+    admin_env = args.admin_token_env
+    if admin_env is not None:
+        try:
+            admin_env = TypeAdapter(EnvName).validate_python(admin_env)
+        except ValidationError:
+            raise ValueError("--admin-token-env requires an environment variable name") from None
+    token = secret(profile.access_token_env)
+    access = CorporateAccess(args.public_host, secret(admin_env), args.max_inflight)
+    access.validate(profile, token)
+    directory = args.state.expanduser() / profile.state_path
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with FileLock(str(directory / "gateway.lock"), timeout=0):
+        journal = Journal(directory / "logs", profile.log_max_bytes)
+        journal.prune_expired(profile.log_retention_days)
+        router = Router(profile, Telemetry(journal))
+        enterprise = None
+        if profile.oidc_only:
+            try:
+                from .enterprise import Enterprise
+                from .enterprise_policy import load_settings
+                enterprise = Enterprise(load_settings(args.enterprise_config), router)
+            except ImportError:
+                raise ValueError("install the enterprise dependency extra for OIDC") from None
+        app = create_app(router, args.port, token, corporate=access, enterprise=enterprise)
+        _LOG.info("Corporate replica %s on port %d, concurrency %d",
+                  profile.endpoint_key, args.port, access.max_inflight)
+        bind = "127.0.0.1" if args.loopback else "0.0.0.0"
+        uvicorn.run(app, host=bind, port=args.port, access_log=False, proxy_headers=False,
+                    ws="none", log_level="warning", timeout_graceful_shutdown=int(profile.timeout_seconds) + 5)
+
+
 def manage_mock_catalog(args, profile: Profile) -> dict:
     """Transfer a mock catalog while the CLI exclusively owns its local profile state."""
+    from .mock_test_git import export_git_catalog, import_git_catalog, read_git_catalog
+    from .mock_tests import MockTests
+    from .router import Router
+
     if not profile.mock_tests_enabled:
         raise ValueError("Mock catalog transfer requires an opted-in test profile")
     directory = args.state.expanduser() / profile.state_path
@@ -174,6 +226,8 @@ def manage_mock_catalog(args, profile: Profile) -> dict:
     with FileLock(str(directory / "gateway.lock"), timeout=0):
         router = Router(profile, Telemetry(Journal(directory / "logs", profile.log_max_bytes)))
         if profile.modules_enabled:
+            from .module_registry import ModuleRegistry
+
             router.modules = ModuleRegistry(router, directory / "modules.json")
         service = MockTests(router, directory / "mock-tests", executable())
         if catalog is not None:
@@ -191,6 +245,8 @@ def open_skills(args, profile: Profile) -> SkillStore:
 
 def manage_skill(args, profile: Profile) -> None:
     """Review, approve or discard a draft using local profile-state permissions."""
+    from .skill_tools import SkillReference
+
     identity = SkillReference.model_validate({"id": args.id}).id if args.id is not None else None
     store = open_skills(args, profile)
     if args.command == "skill-approve":
@@ -438,23 +494,44 @@ def main(argv=None) -> int:
         if args.command == "demo-profile":
             demo_profile(args.profiles.expanduser())
             return 0
+        if args.command == "skills-inventory":
+            from .skill_backend import inventory_report
+
+            print(json.dumps(inventory_report(args.root), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "skills-serve":
+            from .skill_backend import serve_skills
+
+            asyncio.run(serve_skills(args.manifest))
+            return 0
         if args.command == "demo-backend":
+            from .demo import demo_server
+            from .mcp_server import serve_stdio
+
             asyncio.run(serve_stdio(demo_server()))
             return 0
         if args.command == "mock-test-worker":
+            from .mock_test_worker import serve_mock_worker
+
             asyncio.run(serve_mock_worker(args.fixture))
             return 0
         if args.command == "mock-catalog" and args.action == "check":
+            from .mock_test_git import read_git_catalog
+
             print(json.dumps(read_git_catalog(args.directory.expanduser()).counts()))
             return 0
         if args.command == "desktop":
+            from .desktop_profiles import desktop_command
+            from .profile_additions import request_apply
+
             if args.action == "stop":
                 profile = load_profile(args.profiles.expanduser(), args.profile)
                 state_dir = args.state.expanduser().resolve() / profile.state_path
                 stop_running_profile(state_dir, profile.name, Path(executable()[0]))
                 return 0
             apply_port = partial(apply_desktop_port, args) if sys.platform == "darwin" else None
-            desktop_command(args, sys.stdin, sys.stdout, mac_keychain, apply_port=apply_port)
+            desktop_command(args, sys.stdin, sys.stdout, mac_keychain, apply_port=apply_port,
+                            apply_saved=request_apply)
             return 0
         session = session_from_cli(args)
         if args.command == "session-tag":
@@ -463,13 +540,17 @@ def main(argv=None) -> int:
             print(session.tag)
             return 0
         profile = load_profile(args.profiles.expanduser(), args.profile)
+        if profile.oidc_only and args.command != "serve-corporate":
+            raise ValueError("OIDC-only profile requires serve-corporate")
         if args.command == "mock-catalog":
             print(json.dumps(manage_mock_catalog(args, profile)))
             return 0
         args.port_override = args.port
         args.port = profile.resolve_port(args.port)
         origin = f"http://127.0.0.1:{args.port}"
-        if args.command == "config":
+        if args.command == "serve-corporate":
+            serve_corporate(args, profile)
+        elif args.command == "config":
             print(config_fragment(args, profile, session))
         elif args.command in {"skill-review", "skill-approve", "skill-discard"}:
             manage_skill(args, profile)
@@ -486,9 +567,14 @@ def main(argv=None) -> int:
             if args.command == "serve":
                 serve(args, profile, token, store)
             elif args.command == "status":
+                from .local_client import read_status
+
                 status = asyncio.run(read_status(origin, profile.endpoint_key, token, profile.timeout_seconds))
                 print(json.dumps(status, ensure_ascii=False, indent=2))
             else:
+                from .bridge import bridge
+                from .hook_lifecycle import HOOK_ENV
+
                 backend = getattr(args, "backend", None)
                 if backend is not None and backend not in profile.backends:
                     raise ValueError("unknown backend for this profile")

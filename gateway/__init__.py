@@ -1,3 +1,3 @@
 """Local MCP gateway for a single machine."""
 
-VERSION = "0.18.2"
+VERSION = "0.18.3"

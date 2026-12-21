@@ -12,6 +12,34 @@ from gateway.router import Router
 from gateway.telemetry import Journal, Telemetry
 
 
+def test_desktop_loads_profile_with_agent_workflows_and_read_cache(tmp_path):
+    """List a saved profile with all three options and keep its revision stable."""
+    config = {
+        "name": "sandbox",
+        "access_token_env": "FIXTURE_TOKEN",
+        "management_bridge": True,
+        "agent_discovery": True,
+        "modules_enabled": True,
+        "agent_optimizations": True,
+        "atlas_workflows": True,
+        "read_cache": ["agmemory.memory_capabilities", "agmemory.knowledge_capabilities"],
+        "backends": {"agmemory": {"transport": "stdio", "command": "/usr/bin/true"}},
+    }
+    path = tmp_path / "sandbox.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    before = profile_inventory(tmp_path)
+    assert before["unavailable"] == 0
+    assert [profile["name"] for profile in before["profiles"]] == ["sandbox"]
+
+    config["read_cache"].reverse()
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert profile_inventory(tmp_path) == before
+    (tmp_path / "invalid.json").write_text(
+        json.dumps(config | {"name": "invalid", "unexpected": True}), encoding="utf-8",
+    )
+    assert profile_inventory(tmp_path) == {"profiles": before["profiles"], "unavailable": 1}
+
+
 def test_desktop_saves_token_references_and_adds_with_revision(tmp_path):
     """Create both Keychain items, then add a validated backend without exposing secrets."""
     secrets = {}

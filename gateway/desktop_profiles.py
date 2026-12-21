@@ -43,9 +43,9 @@ class PortChange(BaseModel):
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 def profile_summary(profile: Profile) -> dict:
-    """Return display metadata without credentials or upstream addresses."""
+    """Return safe display metadata and an order-independent profile revision."""
     values = profile.model_dump(mode="json", round_trip=True)
-    for key in ("denied", "singleflight", "module_chain_tools"):
+    for key in ("denied", "singleflight", "module_chain_tools", "read_cache"):
         values[key].sort()
     normalized = json.dumps(values, sort_keys=True, separators=(",", ":"))
     protected = bool(profile.access_token_keychain or profile.access_token_env)

@@ -133,6 +133,7 @@ class Profile(BaseModel):
     agent_discovery: bool = Field(default=False, strict=True)
     agent_optimizations: bool = Field(default=False, strict=True)
     atlas_workflows: bool = Field(default=False, strict=True)
+    tasks_workflows: bool = Field(default=False, strict=True)
     modules_enabled: bool = Field(default=False, strict=True)
     mock_tests_enabled: bool = Field(default=False, strict=True)
     chain_suggestions: bool = Field(default=False, strict=True)
@@ -199,6 +200,8 @@ class Profile(BaseModel):
             raise ValueError("agent_optimizations requires agent_discovery and modules_enabled")
         if self.atlas_workflows and not self.agent_optimizations:
             raise ValueError("atlas_workflows requires agent_optimizations")
+        if self.tasks_workflows and not self.agent_optimizations:
+            raise ValueError("tasks_workflows requires agent_optimizations")
         if self.module_chain_tools and not self.modules_enabled:
             raise ValueError("module_chain_tools requires modules_enabled")
         if self.chain_suggestions and not self.modules_enabled:

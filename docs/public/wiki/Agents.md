@@ -90,13 +90,37 @@ On a token-protected local profile, enable `management_bridge`, `modules_enabled
 | `gateway_optimization_run` | `{"name":"agmemory_capabilities","data":{}}` |
 | `gateway_chains_suggest` | `{"tool":"code-atlas.list_projects","limit":3}` |
 
-Search with `{}` to see published modules and their input schemas, hooks, singleflight and eligible chain tools. The limit is 1–20 per group (default 10). Narrow the query if `truncated` is true. The examples require the pilot publications and an exact registered project name. Run accepts only published modules and rechecks read permissions. Drafts and management writes stay private.
+Search with `{}` to see published modules and their input schemas, hooks, singleflight and eligible chain tools. The limit is 1–20 per group (default 10). Narrow the query if `truncated` is true. The examples require the pilot publications and an exact registered project name. Run accepts published modules and enabled built-in workflows and rechecks read permissions. Drafts and management writes stay private.
 
 In the pilot, the `defaults` before-hook on `code-atlas.search_nodes` and `code-atlas.search_checkout_nodes` adds `compact:true` only when omitted. For full results call the underlying tool through Gateway with `"compact":false`. A direct connection to the backend bypasses Gateway hooks.
 
 Enable `chain_suggestions` separately for suggestions (limit 1–5, default 3). Without an explicit `_meta["ag-mcp-gateway/task-id"]` or trace, `workflow_tags` estimates a workflow within one stdio bridge and session. A 10-second idle gap ends the group. Treat `task_source=bridge` as a heuristic. Suggestions require at least two settled groups with the same 2–4 sequential successful reads in recent journal history. Overlaps, longer groups, joined calls and module steps are excluded. Suggestions are never saved or run automatically.
 
 Verify actual use in the call journal. Check `outcome=ok`, `before_hook_applied` and `before_hook_changed` (or the matching `after_` fields). An explicit `compact:false` can yield applied=true and changed=false. Group `module_step=true` events by `operation_id`. Singleflight shares eligible identical concurrent reads. Look for `joined=true` and compare the process counters `received`, `upstream` and `merged`. `upstream_output_bytes_avoided_estimate` estimates response bytes avoided on successful joins.
+
+### Compact AG Tasks reads
+
+On the protected aggregate profile above, enable `tasks_workflows` and allow `ag-tasks.tasks_get` in `module_chain_tools`. Check the live catalog for compact arguments and an explicit boolean `readOnlyHint: true`. Gateway forwards valid upstream annotations, including false and extension fields. Missing or malformed hints grant no read permission. The workflow is off by default.
+
+Find `tasks_get_many` via `gateway_optimizations_search` and check its schema. An existing publication with that name takes precedence. Send one request to `gateway_optimization_run`.
+
+```json
+{"name":"tasks_get_many","data":{"issue_ids":["TASK-12","TASK-15","TASK-12"]}}
+```
+
+Use 1–8 exact IDs or current keys. Each item makes an ordered `tasks_get` read with `compact=true` and `max_bytes=3072`. Each read rechecks policy and rejects hooks that change these arguments. The batch shares one profile timeout capped at 60 seconds. The JSON result is limited to 32 KiB before MCP framing.
+
+Check `isError` first, then every entry in `structuredContent.result.items`. Each has `issue_id` and `ok`. By default, success returns the compact handoff in `result`, including `omitted`. Failure returns an `error` code. Order and duplicates are preserved. For an old alias, resolve the current key or ID first. The batch saves client round trips. It does not provide a transactional snapshot.
+
+By default, `content[0].text` also contains the complete JSON result for text-only clients. Set `data.structured_only` to boolean `true` only when the receiving client can read `structuredContent.result.items` directly. A successful response then has `content: []`.
+
+To limit each successful `result`, pass `data.fields` alone or combine it with `structured_only`.
+
+```json
+{"name":"tasks_get_many","data":{"issue_ids":["TASK-12","TASK-15","TASK-12"],"fields":["key","status"],"structured_only":true}}
+```
+
+Choose one or more distinct names from `key`, `status`, `definitionRevision`, `resultGeneration` and `intendedRole`. Gateway rejects invalid selections, including paths, empty lists and null, before reading any task. It validates the entire handoff and task identity, then returns only the selected fields in each successful `result`. The text copy, when present, contains the same selection. Missing or omitted fields, blank or non-string labels and counters other than nonnegative integers produce `invalid_handoff` for that item. Omit `fields` when you need the compact handoff and its omission list.
 
 ### Built-in Atlas workflows and usage
 

@@ -380,13 +380,14 @@ class Router:
 
     async def call(self, name: str, arguments: dict, *, metadata: dict | None = None,
                    require_read_only: bool = False, mock_trace: dict | None = None,
-                   operation_id: str | None = None) -> types.CallToolResult:
+                   operation_id: str | None = None, fixed_arguments: bool = False) -> types.CallToolResult:
         """
         Check policy and hooks, then reuse eligible capability reads or dispatch upstream.
 
         An internal mock caller may supply a fresh dictionary for stage outcomes.
         The trace records stage states and a change flag without copying payloads.
         An operation ID links a module step without forwarding it to the upstream.
+        With fixed arguments, a hook may validate a read but cannot change its target or budget.
         """
         start = monotonic()
         if mock_trace is not None:
@@ -486,6 +487,8 @@ class Router:
                 changed = arguments != original_arguments
                 if not changed and arguments is not original_arguments:
                     changed = json_signature(arguments) != json_signature(original_arguments)
+                if fixed_arguments and changed:
+                    raise ModuleError("A hook changed fixed workflow arguments")
                 if mock_trace is not None:
                     mock_trace["arguments_changed"] = changed
             encoded = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"),

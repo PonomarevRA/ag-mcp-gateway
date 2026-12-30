@@ -2,9 +2,35 @@
 
 from jsonschema.exceptions import SchemaError, ValidationError
 from mcp import ClientSession, types
+from pydantic import field_validator
 from referencing.exceptions import Unresolvable
 
 from .schema_checks import SchemaChecks
+
+
+_BOOLEAN_HINTS = {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
+
+
+class CatalogPage(types.ListToolsResult):
+    """Preserve valid annotations without converting non-boolean hints into permissions."""
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def check_hints(cls, tools):
+        """Drop malformed hints before SDK coercion, retaining false, unknown and extension fields."""
+        if not isinstance(tools, list):
+            return tools
+        validated = []
+        for tool in tools:
+            hints = tool.get("annotations") if isinstance(tool, dict) else None
+            if isinstance(hints, dict):
+                # The SDK would otherwise treat e.g. "true" and 1 as a read-only declaration.
+                clean = {key: value for key, value in hints.items()
+                         if key not in _BOOLEAN_HINTS or isinstance(value, bool)}
+                if len(clean) != len(hints):
+                    tool = {**tool, "annotations": clean}
+            validated.append(tool)
+        return validated
 
 
 class PublishedOutputError(ValueError):
@@ -20,7 +46,7 @@ class CatalogSession(ClientSession):
         if cursor is not None or meta is not None:
             params = types.PaginatedRequestParams(cursor=cursor, _meta=meta)
         request = types.ClientRequest(types.ListToolsRequest(params=params))
-        return await self.send_request(request, types.ListToolsResult)
+        return await self.send_request(request, CatalogPage)
 
     async def request_tool(self, name: str, arguments: dict | None, meta: dict | None) -> types.CallToolResult:
         """Send a tool request without consulting a mutable catalog cache."""

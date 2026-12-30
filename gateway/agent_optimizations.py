@@ -49,9 +49,15 @@ class AgentOptimizations:
         self.chains = management.chains
         self.catalog_version = lambda: None
         self.workflows = {}
+        self.workflow_catalogs = []
         if self.router.profile.atlas_workflows:
-            from .atlas_actions import ATLAS_ACTIONS
-            self.workflows = ATLAS_ACTIONS
+            from .atlas_actions import ATLAS_ACTIONS, atlas_tools, run_atlas
+            self.workflow_catalogs.append((atlas_tools, ATLAS_ACTIONS))
+            self.workflows.update(dict.fromkeys(ATLAS_ACTIONS, run_atlas))
+        if self.router.profile.tasks_workflows:
+            from .tasks_actions import TASKS_ACTIONS, run_tasks, tasks_tools
+            self.workflow_catalogs.append((tasks_tools, TASKS_ACTIONS))
+            self.workflows.update(dict.fromkeys(TASKS_ACTIONS, run_tasks))
         self.reserved = set(_RESERVED)
         for service in (management.modules, management.discovery, management.skills,
                         management.diagnostics, management.mock_tests):
@@ -60,7 +66,7 @@ class AgentOptimizations:
         tools = [
             _descriptor(_SEARCH, "Find published read modules, automatic profile hooks, singleflight "
                         "and eligible chain tools. Filter by name, module title or tool.", Search),
-            _descriptor(_RUN, "Run a published read-only module or enabled Atlas workflow with its declared data fields. "
+            _descriptor(_RUN, "Run a published read-only module or enabled workflow with its declared data fields. "
                         "Use gateway_optimizations_search to find the schema.", RunPublished),
         ]
         if self.chains is not None:
@@ -98,11 +104,10 @@ class AgentOptimizations:
             targets = self._targets(tool.name)
             if targets is not None:
                 yield tool, targets
-        if self.workflows:
-            from .atlas_actions import atlas_tools
-            for tool in atlas_tools(self.router):
+        for catalog, targets_by_name in self.workflow_catalogs:
+            for tool in catalog(self.router):
                 if tool.name not in self.modules.registry.state.publications:
-                    yield tool, self.workflows[tool.name]
+                    yield tool, targets_by_name[tool.name]
 
     def decorate(self, tools):
         """Add short contextual hints to the aggregate page only, leaving upstream schemas intact."""
@@ -165,11 +170,11 @@ class AgentOptimizations:
             if request and request.name in self.modules.registry.state.publications:
                 return await self.run(request.name, request.data, metadata)
             elif request and request.name in self.workflows:
-                from .atlas_actions import run_atlas
+                run_workflow = self.workflows[request.name]
 
                 async def execute(operation):
                     """Tie all read steps to this invocation's journal record."""
-                    return await run_atlas(self.router, request.name, request.data, metadata, operation)
+                    return await run_workflow(self.router, request.name, request.data, metadata, operation)
 
                 return await audited(self.router, request.name, "workflow", request.data, metadata,
                                      self.catalog_version(), execute)
